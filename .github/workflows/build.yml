@@ -245,130 +245,17 @@ jobs:
           PR_NUMBER: ${{ inputs.pr_number }}
         run: |
           set -euo pipefail
-          TAG="${{ steps.package.outputs.tag }}"
-          CHANNEL="${{ inputs.channel }}"
-          BASE_VERSION="${{ steps.package.outputs.base_version }}"
-          BUILD_SHA="${{ steps.package.outputs.build_sha }}"
-          SHORT_SHA="${{ steps.package.outputs.short_sha }}"
-          VERSION_CODE="${{ steps.package.outputs.version_code }}"
-          REPO_URL="https://github.com/${GITHUB_REPOSITORY}"
           NOTES="${RUNNER_TEMP}/release-notes.md"
-
-          commit_list() {
-            local range="$1"
-            local out
-            out="$(git log --no-merges --pretty=format:'- %s (%h)' "${range}" 2>/dev/null || true)"
-            if [ -z "${out}" ]; then
-              out="- 无新提交"
-            fi
-            printf '%s\n' "${out}"
-          }
-
-          author_list() {
-            local base="$1"
-            local head="$2"
-            local out
-            out="$(gh api "repos/${GITHUB_REPOSITORY}/compare/${base}...${head}" \
-              --jq '[.commits[]? | select(.author.login != null and .author.login != "github-actions[bot]") | .author.login] | unique | map("@" + .) | join(" ")' \
-              2>/dev/null || true)"
-            if [ -z "${out}" ]; then
-              out="$(git log --no-merges --pretty=format:'%an' "${base}..${head}" 2>/dev/null | sort -u | awk 'NF{printf "%s@%s", (n++ ? " " : ""), $0}' || true)"
-            fi
-            if [ -z "${out}" ]; then
-              out="（暂无）"
-            fi
-            printf '%s\n' "${out}"
-          }
-
-          author_list_all() {
-            local head="$1"
-            local out
-            out="$(gh api "repos/${GITHUB_REPOSITORY}/commits?sha=${head}&per_page=100" \
-              --jq '[.[]? | select(.author.login != null and .author.login != "github-actions[bot]") | .author.login] | unique | map("@" + .) | join(" ")' \
-              2>/dev/null || true)"
-            if [ -z "${out}" ]; then
-              out="$(git log --no-merges --pretty=format:'%an' "${head}" 2>/dev/null | sort -u | awk 'NF{printf "%s@%s", (n++ ? " " : ""), $0}' || true)"
-            fi
-            if [ -z "${out}" ]; then
-              out="（暂无）"
-            fi
-            printf '%s\n' "${out}"
-          }
-
-          if [ "${CHANNEL}" = "beta" ]; then
-            PREV_BETA="$(git tag --list "v${BASE_VERSION}-beta.*" | grep -vx "${TAG}" | sort -V | tail -n1 || true)"
-            if [ -n "${PREV_BETA}" ]; then
-              DELTA_RANGE="${PREV_BETA}..${BUILD_SHA}"
-              DELTA_TITLE="本次新增（${PREV_BETA} → ${TAG}）"
-            else
-              DELTA_RANGE="origin/main..${BUILD_SHA}"
-              DELTA_TITLE="本次新增（${TAG}）"
-            fi
-            CUMULATIVE_RANGE="origin/main..${BUILD_SHA}"
-            DELTA_COMMITS="$(commit_list "${DELTA_RANGE}")"
-            CUMULATIVE_COMMITS="$(commit_list "${CUMULATIVE_RANGE}")"
-            AUTHORS="$(author_list main "${BUILD_SHA}")"
-
-            cat > "${NOTES}" <<MYGRAM_NOTES_EOF
-          ## 🧪 Beta: ${TAG}
-
-          - 渠道：beta（预发布）
-          - 编译提交：${SHORT_SHA}（完整：${BUILD_SHA}）
-          - 提交链接：${REPO_URL}/commit/${BUILD_SHA}
-          - 版本：${BASE_VERSION}（versionCode ${VERSION_CODE}）
-
-          ### 📝 ${DELTA_TITLE}
-          ${DELTA_COMMITS}
-
-          ### 📚 累计更新（包含 ${BASE_VERSION} 当前 Beta 周期全部内容）
-          ${CUMULATIVE_COMMITS}
-
-          ### 👥 贡献者
-          ${AUTHORS}
-
-          **Full Changelog**: ${REPO_URL}/compare/main...${TAG}
-          MYGRAM_NOTES_EOF
-          else
-            PREV_RELEASE="$(git tag --list 'v*-release.*' | grep -vx "${TAG}" | sort -V | tail -n1 || true)"
-            if [ -n "${PREV_RELEASE}" ]; then
-              CHANGES_RANGE="${PREV_RELEASE}..${BUILD_SHA}"
-              CHANGES_TITLE="更新内容（${PREV_RELEASE} → ${TAG}）"
-              FULL_CHANGELOG="${REPO_URL}/compare/${PREV_RELEASE}...${TAG}"
-              AUTHORS="$(author_list "${PREV_RELEASE}" "${BUILD_SHA}")"
-            else
-              CHANGES_RANGE="${BUILD_SHA}"
-              CHANGES_TITLE="首次正式发布（当前仓库提交记录）"
-              FULL_CHANGELOG=""
-              AUTHORS="$(author_list_all "${BUILD_SHA}")"
-            fi
-            COMMITS="$(commit_list "${CHANGES_RANGE}")"
-            PR_LINE=""
-            if [ -n "${PR_NUMBER:-}" ]; then
-              PR_LINE="- 合并 PR：#${PR_NUMBER}"
-            fi
-            CHANGELOG_FOOTER=""
-            if [ -n "${FULL_CHANGELOG}" ]; then
-              CHANGELOG_FOOTER=$'\n'"**Full Changelog**: ${FULL_CHANGELOG}"
-            fi
-
-            cat > "${NOTES}" <<MYGRAM_NOTES_EOF
-          ## 🚀 Release: ${TAG}
-
-          - 渠道：release（正式版）
-          - 编译提交：${SHORT_SHA}（完整：${BUILD_SHA}）
-          - 提交链接：${REPO_URL}/commit/${BUILD_SHA}
-          - 版本：${BASE_VERSION}（versionCode ${VERSION_CODE}）
-          ${PR_LINE}
-
-          ### 📝 ${CHANGES_TITLE}
-          ${COMMITS}
-
-          ### 👥 贡献者
-          ${AUTHORS}${CHANGELOG_FOOTER}
-          MYGRAM_NOTES_EOF
-          fi
-
-          cat "${NOTES}"
+          python3 .github/scripts/generate_release_notes.py \
+            --channel "${{ inputs.channel }}" \
+            --tag "${{ steps.package.outputs.tag }}" \
+            --base-version "${{ steps.package.outputs.base_version }}" \
+            --head "${{ steps.package.outputs.build_sha }}" \
+            --short-sha "${{ steps.package.outputs.short_sha }}" \
+            --version-code "${{ steps.package.outputs.version_code }}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --pr-number "${PR_NUMBER:-}" \
+            --output "${NOTES}"
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v7

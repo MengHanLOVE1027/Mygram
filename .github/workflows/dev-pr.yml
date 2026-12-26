@@ -56,7 +56,7 @@ jobs:
           fi
 
           AUTHORS="$(gh api "repos/${GITHUB_REPOSITORY}/compare/main...dev" \
-            --jq '[.commits[]? | select(.author.login != "github-actions[bot]") | .author.login // empty] | unique | map("@" + .) | join(" ")' \
+            --jq '[.commits[]? | select(.author.login != null and .author.login != "github-actions[bot]") | .author.login] | unique | map("[**@" + . + "**](https://github.com/" + . + ")") | join(" ")' \
             2>/dev/null || true)"
           if [ -z "${AUTHORS}" ]; then
             AUTHORS="（暂无）"
