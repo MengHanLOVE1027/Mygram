@@ -171,6 +171,8 @@ async fn main() {
         .route("/health", get(handlers::health))
         .route("/auth/register", post(handlers::register))
         .route("/auth/login", post(handlers::login))
+        .route("/auth/change-password", post(handlers::change_password))
+        .route("/e2ee/vault", get(handlers::get_e2ee_vault).put(handlers::put_e2ee_vault))
         .route("/keys", put(handlers::put_public_key))
         .route("/users/me", get(handlers::get_me).patch(handlers::update_me))
         .route("/users/search", get(handlers::search_users))

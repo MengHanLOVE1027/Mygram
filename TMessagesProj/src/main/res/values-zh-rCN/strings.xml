@@ -2584,6 +2584,8 @@
     <string name="MygramAdminSaveFailed">保存失败：%1$s</string>
     <string name="MygramCheckUpdate">检查更新</string>
     <string name="MygramCheckUpdateInfo">从 GitHub Releases 检测新版本，下载并安装 APK</string>
+    <string name="MygramChangePassword">修改登录密码</string>
+    <string name="MygramChangePasswordInfo">修改登录密码；其他设备需用新密码重新登录</string>
     <string name="MygramLiveLogs">悬浮窗实时日志</string>
     <string name="MygramLiveLogsInfo">在其他应用上层实时查看运行日志</string>
     <string name="MygramLiveLogsTitle">Mygram 日志</string>

@@ -25,13 +25,16 @@ struct Claims {
     sub: i64,
     iat: i64,
     exp: i64,
+    /// Password generation. Tokens issued before this field existed have version 0.
+    #[serde(default)]
+    ver: i64,
 }
 
 const TOKEN_TTL_MS: i64 = 3650 * 24 * 3600 * 1000;
 
-pub fn issue_token(secret: &str, user_id: i64) -> String {
+pub fn issue_token(secret: &str, user_id: i64, auth_version: i64) -> String {
     let now = now_ms();
-    let claims = Claims { sub: user_id, iat: now, exp: now + TOKEN_TTL_MS };
+    let claims = Claims { sub: user_id, iat: now, exp: now + TOKEN_TTL_MS, ver: auth_version };
     let payload = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&claims).unwrap_or_default());
     let mut mac = HmacSha256::new_from_slice(secret.as_bytes()).expect("hmac key");
     mac.update(payload.as_bytes());
@@ -39,7 +42,7 @@ pub fn issue_token(secret: &str, user_id: i64) -> String {
     format!("{payload}.{sig}")
 }
 
-pub fn verify_token(secret: &str, token: &str) -> Option<i64> {
+pub fn verify_token(secret: &str, token: &str) -> Option<(i64, i64)> {
     let (payload, sig) = token.split_once('.')?;
     let sig_bytes = URL_SAFE_NO_PAD.decode(sig).ok()?;
     let mut mac = HmacSha256::new_from_slice(secret.as_bytes()).ok()?;
@@ -49,7 +52,7 @@ pub fn verify_token(secret: &str, token: &str) -> Option<i64> {
     let claims: Claims = serde_json::from_slice(&raw).ok()?;
     // Self-hosted Mygram: tokens are long-lived; keep tokens issued before the TTL extension valid too.
     let _ = claims.exp;
-    Some(claims.sub)
+    Some((claims.sub, claims.ver))
 }
 
 pub fn load_auth_user(conn: &Connection, user_id: i64) -> ApiResult<AuthUser> {
@@ -71,7 +74,19 @@ pub fn load_auth_user(conn: &Connection, user_id: i64) -> ApiResult<AuthUser> {
 }
 
 pub fn auth_from_token(token: &str, conn: &Connection, secret: &str) -> ApiResult<AuthUser> {
-    let uid = verify_token(secret, token).ok_or_else(|| ApiError::unauthorized("invalid or expired token"))?;
+    let (uid, ver) = verify_token(secret, token).ok_or_else(|| ApiError::unauthorized("invalid or expired token"))?;
+    let stored: Option<(i64, i64)> = conn
+        .query_row("SELECT is_banned, auth_version FROM users WHERE id = ?1", params![uid], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?;
+    let Some((is_banned, current_ver)) = stored else {
+        return Err(ApiError::unauthorized("user no longer exists"));
+    };
+    if is_banned != 0 {
+        return Err(ApiError::unauthorized("user no longer exists"));
+    }
+    if ver != current_ver {
+        return Err(ApiError::password_changed("password changed; please sign in again"));
+    }
     load_auth_user(conn, uid)
 }
 

@@ -842,6 +842,7 @@ public class SettingsActivity extends BaseFragment implements NotificationCenter
             items.add(SettingCell.Factory.of(29, 0xFF6B7280, 0xFF4B5563, R.drawable.menu_feature_code, getString(R.string.MygramAdminSettings), getString(R.string.MygramAdminSettingsInfo)));
         }
         items.add(SettingCell.Factory.of(28, 0xFF3BAA6E, 0xFF238A56, R.drawable.menu_feature_code, getString(R.string.MygramCheckUpdate), getString(R.string.MygramCheckUpdateInfo)));
+        items.add(SettingCell.Factory.of(30, 0xFF3B82F6, 0xFF2563EB, R.drawable.menu_feature_code, getString(R.string.MygramChangePassword), getString(R.string.MygramChangePasswordInfo)));
         items.add(UItem.asShadow(null));
 
         items.add(UItem.asHeader(getString(R.string.SettingsHelp)));
@@ -989,6 +990,9 @@ public class SettingsActivity extends BaseFragment implements NotificationCenter
                 break;
             case 28:
                 tw.nekomimi.privatechat.MygramUpdater.check(getParentActivity(), true);
+                break;
+            case 30:
+                presentFragment(new tw.nekomimi.privatechat.MygramChangePasswordFragment());
                 break;
             case 29:
                 presentSettingFragment(new MygramAdminSettingsActivity());

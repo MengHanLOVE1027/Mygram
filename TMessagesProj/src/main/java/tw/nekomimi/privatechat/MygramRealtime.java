@@ -72,7 +72,10 @@ public final class MygramRealtime {
                 return;
             }
             long now = SystemClock.elapsedRealtime();
-            if (instance != null && !instance.stopped && now - lastCreateElapsed < 3000L) {
+            // Throttle only repeated starts for the same session. A rotated token (password
+            // change) or a changed server must reconnect immediately with the new credentials.
+            if (instance != null && !instance.stopped && now - lastCreateElapsed < 3000L
+                    && instance.account == account && instance.baseUrl.equals(base) && instance.token.equals(token)) {
                 return;
             }
             if (instance != null) {
@@ -148,6 +151,13 @@ public final class MygramRealtime {
             reconnectAttempts = 0;
         }
         FileLog.d("MygramRealtime ws closed: " + (reason == null ? "unknown" : reason));
+        boolean authRevoked = "password_changed".equals(reason) || "unauthorized".equals(reason);
+        if (authRevoked && !MygramRequestRouter.isPasswordChangePending()) {
+            if (MygramRequestRouter.expireSessionIfTokenMatches(account, token)) {
+                stopped = true;
+                return;
+            }
+        }
         scheduleReconnect();
     }
 
@@ -217,6 +227,12 @@ public final class MygramRealtime {
                     break;
                 case "read.update":
                     handleReadUpdate(data);
+                    break;
+                case "session.revoked":
+                    if (!MygramRequestRouter.isPasswordChangePending()
+                            && MygramRequestRouter.expireSessionIfTokenMatches(account, token)) {
+                        stopped = true;
+                    }
                     break;
                 case "hello":
                     reconnectAttempts = 0;

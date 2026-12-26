@@ -70,6 +70,67 @@ public final class MygramRequestRouter {
     private static final AtomicBoolean AUTH_EXPIRED_HANDLED = new AtomicBoolean(false);
     private static final AtomicBoolean PHOTO_CACHE_RESET_DONE = new AtomicBoolean(false);
     private static final java.util.concurrent.atomic.AtomicInteger UNSUPPORTED_REQUESTS = new java.util.concurrent.atomic.AtomicInteger();
+    private static int PASSWORD_CHANGES_PENDING = 0;
+
+    /** Marks an in-flight self-service password change so its own old-token revocation is ignored. */
+    public static synchronized void beginPasswordChange() {
+        PASSWORD_CHANGES_PENDING++;
+    }
+
+    public static synchronized void endPasswordChange() {
+        if (PASSWORD_CHANGES_PENDING > 0) PASSWORD_CHANGES_PENDING--;
+    }
+
+    public static synchronized boolean isPasswordChangePending() {
+        return PASSWORD_CHANGES_PENDING > 0;
+    }
+
+    /**
+     * Expires the local session only if it still uses the token that the server rejected.
+     * A late 401/close from an old token must never wipe a freshly rotated password token.
+     */
+    public static boolean expireSessionIfTokenMatches(int account, String expectedToken) {
+        if (expectedToken == null || expectedToken.isEmpty()) return false;
+        Context context = ApplicationLoader.applicationContext;
+        if (context == null) return false;
+        String current = PrivateSession.INSTANCE.token(context);
+        if (current == null || !current.equals(expectedToken)) return false;
+        PrivateSession.INSTANCE.clearAuth(context);
+        AndroidUtilities.runOnUIThread(() -> {
+            try {
+                AccountInstance.getInstance(account).getMessagesController().performLogout(2);
+            } catch (Throwable t) {
+                FileLog.e("MygramRouter logout failed: " + t.getMessage());
+            }
+        });
+        return true;
+    }
+
+    /** Fetches the current private profile and updates both the cached user and local-only fields. */
+    public static void refreshMe(int account) {
+        Context context = ApplicationLoader.applicationContext;
+        if (context == null) return;
+        final String base = PrivateSession.INSTANCE.baseUrl(context);
+        final String requestToken = PrivateSession.INSTANCE.token(context);
+        if (base == null || base.isEmpty() || requestToken == null || requestToken.isEmpty()) return;
+        Utilities.globalQueue.postRunnable(() -> {
+            try {
+                PrivateApiClient client = new PrivateApiClient(base, requestToken);
+                PrivateUser me = client.me();
+                if (me == null) return;
+                // Ignore a slow response if the account/server/token changed while it was in flight.
+                if (!base.equals(PrivateSession.INSTANCE.baseUrl(context))
+                        || !requestToken.equals(PrivateSession.INSTANCE.token(context))) return;
+                applySelfUser(account, me);
+            } catch (Throwable t) {
+                if (t instanceof PrivateApiException && ((PrivateApiException) t).getStatus() == 401) {
+                    expireSessionIfTokenMatches(account, requestToken);
+                } else {
+                    FileLog.e("MygramRouter refreshMe: " + t.getMessage());
+                }
+            }
+        });
+    }
 
     /** One-time cleanup of legacy Nekogram sent_files entries whose single photo size was a 90px thumb. */
     private static void ensurePhotoCacheReset(int account, Context context) {
@@ -126,8 +187,10 @@ public final class MygramRequestRouter {
         TLObject response = null;
         TLRPC.TL_error error = null;
         Context context = ApplicationLoader.applicationContext;
+        String requestToken = null;
         try {
             String token = PrivateSession.INSTANCE.token(context);
+            requestToken = token;
             if (token == null) {
                 throw new PrivateApiException(401, MygramStrings.pick("请先登录 Mygram 服务器", "Please sign in to the Mygram server first"));
             }
@@ -140,16 +203,7 @@ public final class MygramRequestRouter {
         } catch (PrivateApiException e) {
             FileLog.e("MygramRouter " + request.getClass().getSimpleName() + " -> HTTP " + e.getStatus() + " " + e.getMessage());
             if (e.getStatus() == 401 && context != null) {
-                PrivateSession.INSTANCE.clearAuth(context);
-                if (AUTH_EXPIRED_HANDLED.compareAndSet(false, true)) {
-                    AndroidUtilities.runOnUIThread(() -> {
-                        try {
-                            AccountInstance.getInstance(account).getMessagesController().performLogout(2);
-                        } catch (Throwable t) {
-                            FileLog.e("MygramRouter logout failed: " + t.getMessage());
-                        }
-                    });
-                }
+                expireSessionIfTokenMatches(account, requestToken);
             }
             error = error(e.getStatus(), e.getMessage());
         } catch (Throwable e) {

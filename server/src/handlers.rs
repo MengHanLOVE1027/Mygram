@@ -190,7 +190,7 @@ pub async fn register(
     let user = fetch_user(&conn, uid)?.ok_or_else(|| ApiError::internal("user disappeared"))?;
     crate::log::info("AUTH", format!("register ok uid={} username={}", uid, username));
     write_audit_log(&conn, Some(uid), "user.register", &username);
-    let token = issue_token(&state.secret, uid);
+    let token = issue_token(&state.secret, uid, 0);
     Ok((StatusCode::CREATED, Json(json!({ "user": user, "token": token }))))
 }
 
@@ -211,16 +211,16 @@ pub async fn login(State(state): State<AppState>, Json(req): Json<LoginReq>) -> 
     }
     let phone_match = normalize_phone_value(&identifier).ok().flatten().unwrap_or_default();
     let conn = state.db.lock().unwrap();
-    let row: Option<(i64, String, i64)> = conn
+    let row: Option<(i64, String, i64, i64)> = conn
         .query_row(
-            "SELECT id, password_hash, is_banned FROM users \
+            "SELECT id, password_hash, is_banned, auth_version FROM users \
              WHERE lower(username) = ?1 OR lower(email) = ?1 OR (phone IS NOT NULL AND ?2 <> '' AND (phone = ?2 OR (length(?2) >= 6 AND phone LIKE '%' || ?2))) \
              ORDER BY CASE WHEN lower(username) = ?1 THEN 0 WHEN lower(email) = ?1 THEN 1 ELSE 2 END LIMIT 1",
             params![identifier, phone_match],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .optional()?;
-    let Some((uid, hash, is_banned)) = row else {
+    let Some((uid, hash, is_banned, auth_version)) = row else {
         crate::log::warn("AUTH", format!("login failed: user not found identifier={}", identifier));
         return Err(ApiError::unauthorized("invalid username, email or phone or password"));
     };
@@ -236,7 +236,113 @@ pub async fn login(State(state): State<AppState>, Json(req): Json<LoginReq>) -> 
     conn.execute("UPDATE users SET last_seen_at = ?1, last_login_at = ?1 WHERE id = ?2", params![now_ms(), uid])?;
     let user = fetch_user(&conn, uid)?.ok_or_else(|| ApiError::internal("user disappeared"))?;
     crate::log::info("AUTH", format!("login ok uid={} username={}", uid, user.get("username").and_then(|v| v.as_str()).unwrap_or("-")));
-    let token = issue_token(&state.secret, uid);
+    let token = issue_token(&state.secret, uid, auth_version);
+    Ok(Json(json!({ "user": user, "token": token })))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChangePasswordReq {
+    pub old_password: String,
+    pub new_password: String,
+    pub vault: String,
+}
+
+const LEGACY_E2EE_KEYS_SQL: &str =
+    "DELETE FROM cloud_storage WHERE user_id = ?1 AND key IN ('mygram.e2ee.identity.v1', 'mygram.e2ee.identity.auto.v1')";
+
+/// The vault is end-to-end encrypted on the client. The server only checks its envelope
+/// shape and size; it never receives the password or the plaintext identity key.
+fn validate_vault_blob(blob: &str) -> ApiResult<()> {
+    if blob.is_empty() || blob.len() > 256 * 1024 {
+        return Err(ApiError::bad_request("invalid vault data"));
+    }
+    let node: Value = serde_json::from_str(blob).map_err(|_| ApiError::bad_request("invalid vault data"))?;
+    let valid = node.get("v").and_then(Value::as_i64) == Some(1)
+        && node.get("kdf").and_then(Value::as_str) == Some("pbkdf2-hmac-sha256")
+        && node.get("iter").and_then(Value::as_i64).map(|n| (10_000..=2_000_000).contains(&n)).unwrap_or(false)
+        && node.get("salt").and_then(Value::as_str).map(|s| (8..=256).contains(&s.len()) && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')).unwrap_or(false)
+        && node.get("iv").and_then(Value::as_str).map(|s| s.len() == 16 && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')).unwrap_or(false)
+        && node.get("ct").and_then(Value::as_str).map(|s| (40..=200_000).contains(&s.len()) && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')).unwrap_or(false);
+    if !valid {
+        return Err(ApiError::bad_request("invalid vault data"));
+    }
+    Ok(())
+}
+
+pub async fn get_e2ee_vault(State(state): State<AppState>, headers: HeaderMap) -> ApiResult<Json<Value>> {
+    let conn = state.db.lock().unwrap();
+    let auth = auth_from_headers(&headers, &conn, &state.secret)?;
+    let row: Option<(String, i64, i64)> = conn
+        .query_row("SELECT blob, revision, updated_at FROM e2ee_vault WHERE user_id = ?1", params![auth.id], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })
+        .optional()?;
+    Ok(Json(match row {
+        Some((blob, revision, updated_at)) => json!({ "vault": blob, "revision": revision, "updatedAt": updated_at }),
+        None => json!({ "vault": Value::Null, "revision": 0, "updatedAt": 0 }),
+    }))
+}
+
+/// Creates the vault only when none exists. It must never overwrite another device's vault.
+pub async fn put_e2ee_vault(State(state): State<AppState>, headers: HeaderMap, Json(req): Json<CloudValueReq>) -> ApiResult<Json<Value>> {
+    let conn = state.db.lock().unwrap();
+    let auth = auth_from_headers(&headers, &conn, &state.secret)?;
+    validate_vault_blob(&req.value)?;
+    let now = now_ms();
+    let inserted = conn.execute(
+        "INSERT OR IGNORE INTO e2ee_vault (user_id, blob, revision, updated_at) VALUES (?1, ?2, 1, ?3)",
+        params![auth.id, req.value, now],
+    )?;
+    if inserted == 0 {
+        return Err(ApiError::conflict("vault already exists"));
+    }
+    Ok(Json(json!({ "ok": true, "revision": 1, "updatedAt": now })))
+}
+
+pub async fn change_password(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<ChangePasswordReq>,
+) -> ApiResult<Json<Value>> {
+    if req.new_password.len() < 6 {
+        return Err(ApiError::bad_request("password must be at least 6 characters"));
+    }
+    if req.old_password == req.new_password {
+        return Err(ApiError::bad_request("new password must be different from the current password"));
+    }
+    validate_vault_blob(&req.vault)?;
+    let mut conn = state.db.lock().unwrap();
+    let auth = auth_from_headers(&headers, &conn, &state.secret)?;
+    let old_hash: Option<String> = conn.query_row("SELECT password_hash FROM users WHERE id = ?1", params![auth.id], |r| r.get(0)).optional()?;
+    let old_hash = old_hash.ok_or_else(|| ApiError::not_found("user not found"))?;
+    let parsed = PasswordHash::new(&old_hash).map_err(|_| ApiError::internal("bad stored hash"))?;
+    if Argon2::default().verify_password(req.old_password.as_bytes(), &parsed).is_err() {
+        return Err(ApiError::unauthorized("current password is incorrect"));
+    }
+    let salt = SaltString::generate(&mut OsRng);
+    let new_hash = Argon2::default()
+        .hash_password(req.new_password.as_bytes(), &salt)
+        .map_err(|_| ApiError::internal("password hashing failed"))?
+        .to_string();
+    let now = now_ms();
+    let tx = conn.transaction()?;
+    tx.execute("UPDATE users SET password_hash = ?1, auth_version = auth_version + 1 WHERE id = ?2", params![new_hash, auth.id])?;
+    tx.execute(
+        "INSERT INTO e2ee_vault (user_id, blob, revision, updated_at) VALUES (?1, ?2, 1, ?3) \
+         ON CONFLICT(user_id) DO UPDATE SET blob = excluded.blob, revision = e2ee_vault.revision + 1, updated_at = excluded.updated_at",
+        params![auth.id, req.vault, now],
+    )?;
+    tx.execute(LEGACY_E2EE_KEYS_SQL, params![auth.id])?;
+    let version: i64 = tx.query_row("SELECT auth_version FROM users WHERE id = ?1", params![auth.id], |r| r.get(0))?;
+    let user = fetch_user(&tx, auth.id)?.ok_or_else(|| ApiError::not_found("user not found"))?;
+    write_audit_log(&tx, Some(auth.id), "user.password_change", &auth.username);
+    tx.commit()?;
+    drop(conn);
+    // Old sockets receive this event, then websocket close code 4001; they must not auto-reconnect with the old token.
+    state.emit(vec![auth.id], json!({ "type": "session.revoked", "data": { "reason": "password_changed" } }));
+    crate::log::info("AUTH", format!("password changed uid={}", auth.id));
+    let token = issue_token(&state.secret, auth.id, version);
     Ok(Json(json!({ "user": user, "token": token })))
 }
 

@@ -22,6 +22,7 @@ pub fn init_db(conn: &Connection) -> rusqlite::Result<()> {
             email TEXT,
             display_name TEXT NOT NULL DEFAULT '',
             password_hash TEXT NOT NULL,
+            auth_version INTEGER NOT NULL DEFAULT 0,
             bio TEXT NOT NULL DEFAULT '',
             avatar_media_id INTEGER,
             is_admin INTEGER NOT NULL DEFAULT 0,
@@ -126,6 +127,13 @@ pub fn init_db(conn: &Connection) -> rusqlite::Result<()> {
             PRIMARY KEY (user_id, key)
         );
 
+        CREATE TABLE IF NOT EXISTS e2ee_vault (
+            user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+            blob TEXT NOT NULL,
+            revision INTEGER NOT NULL DEFAULT 1,
+            updated_at INTEGER NOT NULL
+        );
+
         CREATE TABLE IF NOT EXISTS audit_logs (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             actor_id INTEGER,
@@ -166,6 +174,9 @@ pub fn init_db(conn: &Connection) -> rusqlite::Result<()> {
     }
     if !user_cols.iter().any(|c| c == "public_key") {
         conn.execute("ALTER TABLE users ADD COLUMN public_key TEXT NOT NULL DEFAULT ''", [])?;
+    }
+    if !user_cols.iter().any(|c| c == "auth_version") {
+        conn.execute("ALTER TABLE users ADD COLUMN auth_version INTEGER NOT NULL DEFAULT 0", [])?;
     }
     let media_cols: Vec<String> = conn.prepare("PRAGMA table_info(media)")?
         .query_map([], |row| row.get::<_, String>(1))?

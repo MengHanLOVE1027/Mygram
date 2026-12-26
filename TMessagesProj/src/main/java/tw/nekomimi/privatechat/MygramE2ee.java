@@ -136,17 +136,42 @@ public final class MygramE2ee {
                     cached = loadIdentity(uid, privB, pubB);
                     if (cached != null) return cached;
                 }
+                // Never generate an identity implicitly. A missing key may mean this device
+                // still has to restore the account's canonical key from the encrypted vault.
+                return null;
+            } catch (Throwable t) {
+                FileLog.e("MygramE2ee identity failed: " + t);
+                return null;
+            }
+        }
+    }
+
+    /**
+     * Explicitly creates and persists this device's identity key. Only the authenticated
+     * onboarding flow may call this, and only after it has checked that the account has no
+     * encrypted vault yet. Other code must use {@link #identityForUid(long)}, which never
+     * invents a new key that could make existing chats undecryptable.
+     */
+    public static Identity createLocalIdentity(long uid) {
+        if (uid <= 0) return null;
+        Context ctx = ApplicationLoader.applicationContext;
+        if (ctx == null) return null;
+        synchronized (LOCK) {
+            Identity existing = identityForUid(uid);
+            if (existing != null) return existing;
+            try {
                 KeyPairGenerator kpg = KeyPairGenerator.getInstance("EC");
                 kpg.initialize(new ECGenParameterSpec("secp256r1"));
                 KeyPair kp = kpg.generateKeyPair();
                 String newPriv = Base64.encodeToString(kp.getPrivate().getEncoded(), Base64.NO_WRAP);
                 String newPub = Base64.encodeToString(kp.getPublic().getEncoded(), Base64.NO_WRAP);
-                p.edit().putLong("uid", uid).putString("priv", newPriv).putString("pub", newPub).apply();
+                ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+                        .putLong("uid", uid).putString("priv", newPriv).putString("pub", newPub).apply();
                 cached = new Identity(uid, kp.getPrivate(), kp.getPublic(), "ec1:" + newPub);
                 FileLog.d("MygramE2ee: generated device identity key for uid=" + uid);
                 return cached;
             } catch (Throwable t) {
-                FileLog.e("MygramE2ee identity failed: " + t);
+                FileLog.e("MygramE2ee identity creation failed: " + t);
                 return null;
             }
         }

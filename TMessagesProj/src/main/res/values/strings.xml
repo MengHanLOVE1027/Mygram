@@ -2665,6 +2665,8 @@
     <string name="MygramAdminSaveFailed">Failed to save: %1$s</string>
     <string name="MygramCheckUpdate">Check for updates</string>
     <string name="MygramCheckUpdateInfo">Check GitHub Releases for a new version and install it</string>
+    <string name="MygramChangePassword">Change login password</string>
+    <string name="MygramChangePasswordInfo">Update the password used to sign in; other devices need to sign in again</string>
     <string name="MygramLiveLogs">Floating Live Logs</string>
     <string name="MygramLiveLogsInfo">Live log window over other apps</string>
     <string name="MygramLiveLogsTitle">Mygram Logs</string>

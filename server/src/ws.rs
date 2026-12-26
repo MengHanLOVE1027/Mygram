@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Query, State};
 use axum::http::HeaderMap;
 use axum::response::IntoResponse;
@@ -140,6 +140,17 @@ async fn handle_socket(
                 match ev {
                     Ok(ev) => {
                         if ev.to.contains(&uid) {
+                            let revoked = serde_json::from_str::<Value>(&ev.payload).ok()
+                                .map(|v| v.get("type").and_then(Value::as_str) == Some("session.revoked"))
+                                .unwrap_or(false);
+                            if revoked {
+                                let _ = socket.send(Message::Text(ev.payload.into())).await;
+                                let _ = socket.send(Message::Close(Some(CloseFrame {
+                                    code: 4001,
+                                    reason: "password_changed".into(),
+                                }))).await;
+                                break;
+                            }
                             if socket.send(Message::Text(ev.payload.into())).await.is_err() { break; }
                         }
                     }

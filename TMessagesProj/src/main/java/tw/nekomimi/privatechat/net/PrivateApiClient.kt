@@ -131,6 +131,9 @@ data class PrivateHistory(
 
 data class PrivateAuthResult(val user: PrivateUser, val token: String)
 
+/** Server-side encrypted E2EE identity vault. The server can store but never decrypt it. */
+data class E2eeVault(val vault: String? = null, val revision: Long = 0, val updatedAt: Long = 0)
+
 data class PrivateAuditConfig(
     val adminViewDeleted: Boolean = true,
     val adminViewDm: Boolean = true,
@@ -188,7 +191,7 @@ data class PrivateAdminStats(
     val time: Long = 0
 )
 
-class PrivateApiException(val status: Int, message: String) : IOException(message)
+class PrivateApiException @JvmOverloads constructor(val status: Int, message: String, val code: String? = null) : IOException(message)
 
 class PrivateApiClient @JvmOverloads constructor(
     baseUrl: String,
@@ -244,6 +247,33 @@ class PrivateApiClient @JvmOverloads constructor(
     fun login(identifier: String, password: String): PrivateAuthResult {
         val result = call("POST", "/auth/login", mapOf("identifier" to identifier, "password" to password), PrivateAuthResult::class.java)
         token = result.token
+        return result
+    }
+
+    fun getE2eeVault(): E2eeVault = call("GET", "/e2ee/vault", null, E2eeVault::class.java)
+
+    fun putE2eeVault(blob: String): JsonObject =
+        call("PUT", "/e2ee/vault", mapOf("value" to blob), JsonObject::class.java)
+
+    /**
+     * Changes the login password and re-encrypts the canonical E2EE vault with the new
+     * password in one server transaction. The current device keeps its identity and receives
+     * a fresh session token; all previously issued tokens/sockets are revoked server-side.
+     */
+    fun changePassword(uid: Long, oldPassword: String, newPassword: String): PrivateAuthResult {
+        if (uid <= 0L) throw IOException("not logged in")
+        // Make sure this account already has a vault (or migrate the local/legacy identity),
+        // and make local state match the server's canonical vault before building the new blob.
+        prepareE2eeAfterAuth(uid, oldPassword)
+        val canonical = getE2eeVault().vault ?: throw IOException("E2EE vault was not created")
+        val newBlob = MygramE2ee.buildIdentityBackup(uid, newPassword)
+        val result = call(
+            "POST", "/auth/change-password",
+            mapOf("oldPassword" to oldPassword, "newPassword" to newPassword, "vault" to newBlob),
+            PrivateAuthResult::class.java
+        )
+        token = result.token
+        MygramE2ee.markBackupSynced(uid)
         return result
     }
 
@@ -550,100 +580,88 @@ class PrivateApiClient @JvmOverloads constructor(
      * Must be called on a background thread before the authenticated UI starts fetching messages.
      */
     fun prepareE2eeAfterAuth(uid: Long, password: String) {
-        if (uid <= 0L || password.isNullOrEmpty()) return
-        try {
-            var hasLocal = MygramE2ee.hasLocalIdentity(uid)
-            if (!hasLocal) {
-                var backup: String? = null
-                try {
-                    backup = cloudGet(MygramE2ee.BACKUP_CLOUD_KEY)
-                } catch (e: Exception) {
-                    FileLog.e("MygramE2ee backup fetch failed: " + e.message)
+        if (uid <= 0L || password.isNullOrEmpty()) {
+            throw IOException("Mygram account credentials are missing")
+        }
+        val remote = getE2eeVault()
+        val remoteBlob = remote.vault
+        if (!remoteBlob.isNullOrBlank()) {
+            // A vault exists: it is the single source of truth. Restore it before any UI loads
+            // messages. Failure aborts login instead of silently generating another identity.
+            try {
+                if (!MygramE2ee.restoreIdentityFromBackup(uid, password, remoteBlob)) {
+                    throw IOException("E2EE vault is empty")
                 }
+            } catch (e: Exception) {
+                throw IOException("Unable to decrypt this account's E2EE vault with the login password", e)
+            }
+            FileLog.d("MygramE2ee: restored identity from encrypted vault for uid=" + uid)
+        } else {
+            var hasLocal = MygramE2ee.hasLocalIdentity(uid)
+            // One-time migration from legacy cloud storage. Those old backups were written by
+            // older clients; after the vault is created they are removed from the server.
+            if (!hasLocal) {
+                val backup = cloudGet(MygramE2ee.BACKUP_CLOUD_KEY)
                 if (!backup.isNullOrBlank()) {
                     try {
-                        if (MygramE2ee.restoreIdentityFromBackup(uid, password, backup)) {
-                            hasLocal = true
-                            FileLog.d("MygramE2ee: restored identity backup for uid=" + uid)
+                        if (!MygramE2ee.restoreIdentityFromBackup(uid, password, backup)) {
+                            throw IOException("legacy backup is empty")
                         }
                     } catch (e: Exception) {
-                        FileLog.e("MygramE2ee backup restore failed: " + e.message)
+                        throw IOException("Unable to restore this account's previous encrypted backup", e)
                     }
+                    hasLocal = true
+                    FileLog.d("MygramE2ee: restored legacy password backup for uid=" + uid)
                 }
             }
             if (!hasLocal) {
-                var autoBackup: String? = null
-                try {
-                    autoBackup = cloudGet(MygramE2ee.AUTO_BACKUP_CLOUD_KEY)
-                } catch (e: Exception) {
-                    FileLog.e("MygramE2ee auto backup fetch failed: " + e.message)
-                }
-                if (!autoBackup.isNullOrBlank()) {
+                val auto = cloudGet(MygramE2ee.AUTO_BACKUP_CLOUD_KEY)
+                if (!auto.isNullOrBlank()) {
                     try {
-                        if (MygramE2ee.restoreIdentityFromAutoBackup(uid, autoBackup)) {
-                            hasLocal = true
-                            FileLog.d("MygramE2ee: restored automatic identity backup for uid=" + uid)
+                        if (!MygramE2ee.restoreIdentityFromAutoBackup(uid, auto)) {
+                            throw IOException("legacy automatic backup is empty")
                         }
                     } catch (e: Exception) {
-                        FileLog.e("MygramE2ee auto backup restore failed: " + e.message)
+                        throw IOException("Unable to restore this account's previous automatic backup", e)
                     }
+                    hasLocal = true
+                    FileLog.d("MygramE2ee: restored legacy automatic backup for uid=" + uid)
                 }
             }
             if (!hasLocal) {
-                val id = MygramE2ee.identityForUid(uid)
-                if (id == null) {
-                    FileLog.e("MygramE2ee: failed to create device identity for uid=" + uid)
-                    return
+                if (MygramE2ee.createLocalIdentity(uid) == null) {
+                    throw IOException("Unable to create this device's E2EE identity key")
                 }
             }
+            val blob = MygramE2ee.buildIdentityBackup(uid, password)
             try {
-                uploadKey(MygramE2ee.publicKeyForUid(uid))
-            } catch (e: Exception) {
-                FileLog.e("MygramE2ee key upload failed: " + e.message)
+                putE2eeVault(blob)
+            } catch (e: PrivateApiException) {
+                if (e.status != 409) throw e
+                // Another device created the account vault concurrently. Its encrypted identity
+                // wins; adopt it so every device uses the same canonical key.
+                val canonical = getE2eeVault().vault
+                if (canonical.isNullOrBlank()) throw IOException("E2EE vault conflict could not be resolved")
+                try {
+                    if (!MygramE2ee.restoreIdentityFromBackup(uid, password, canonical)) {
+                        throw IOException("canonical E2EE vault is empty")
+                    }
+                } catch (e2: Exception) {
+                    throw IOException("Unable to decrypt the account's E2EE vault with the login password", e2)
+                }
+                FileLog.d("MygramE2ee: adopted existing encrypted vault for uid=" + uid)
             }
-            try {
-                uploadE2eeBackup(uid, password)
-            } catch (e: Exception) {
-                FileLog.e("MygramE2ee backup upload failed: " + e.message)
+            // The vault is now authoritative. Best-effort cleanup of passwordless legacy copies.
+            try { cloudDelete(MygramE2ee.AUTO_BACKUP_CLOUD_KEY) } catch (e: Exception) {
+                FileLog.e("MygramE2ee legacy auto backup cleanup failed: " + e.message)
             }
-        } catch (t: Throwable) {
-            FileLog.e("MygramE2ee prepare failed: " + t.message)
+            try { cloudDelete(MygramE2ee.BACKUP_CLOUD_KEY) } catch (e: Exception) {
+                FileLog.e("MygramE2ee legacy backup cleanup failed: " + e.message)
+            }
         }
-    }
-
-    /** Encrypts the local identity with the account password and stores it in cloud storage. */
-    fun uploadE2eeBackup(uid: Long, password: String) {
         val pub = MygramE2ee.publicKeyForUid(uid)
-        if (pub.isNotEmpty()) {
-            try {
-                uploadKey(pub)
-            } catch (e: Exception) {
-                FileLog.e("MygramE2ee key upload failed: " + e.message)
-            }
-        }
-        val backup = MygramE2ee.buildIdentityBackup(uid, password)
-        cloudSet(MygramE2ee.BACKUP_CLOUD_KEY, backup)
-        try {
-            cloudSet(MygramE2ee.AUTO_BACKUP_CLOUD_KEY, MygramE2ee.buildAutoIdentityBackup(uid))
-            MygramE2ee.markAutoBackupSynced(uid)
-        } catch (e: Exception) {
-            FileLog.e("MygramE2ee auto backup upload failed: " + e.message)
-        }
-        MygramE2ee.markBackupSynced(uid)
-    }
-
-    /** Stores the default automatic identity backup; requires no password prompt. */
-    fun uploadAutoE2eeBackup(uid: Long) {
-        val pub = MygramE2ee.publicKeyForUid(uid)
-        if (pub.isNotEmpty()) {
-            try {
-                uploadKey(pub)
-            } catch (e: Exception) {
-                FileLog.e("MygramE2ee key upload failed: " + e.message)
-            }
-        }
-        cloudSet(MygramE2ee.AUTO_BACKUP_CLOUD_KEY, MygramE2ee.buildAutoIdentityBackup(uid))
-        MygramE2ee.markAutoBackupSynced(uid)
+        if (pub.isEmpty()) throw IOException("Unable to load this device's E2EE public key")
+        uploadKey(pub)
         MygramE2ee.markBackupSynced(uid)
     }
 
@@ -710,12 +728,16 @@ class PrivateApiClient @JvmOverloads constructor(
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
                 if (!finishSocket(generation)) return
-                onClosed(reason.ifEmpty { "closed($code)" })
+                val mapped = if (code == 4001 || reason == "password_changed") "password_changed"
+                    else reason.ifEmpty { "closed($code)" }
+                onClosed(mapped)
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                 if (!finishSocket(generation)) return
-                onClosed(t.message ?: t.javaClass.simpleName)
+                val mapped = if (response?.code == 401) "unauthorized"
+                    else t.message ?: t.javaClass.simpleName
+                onClosed(mapped)
             }
         })
         val stale: Boolean
@@ -795,12 +817,18 @@ class PrivateApiClient @JvmOverloads constructor(
 
     private fun errorFrom(resp: Response, cachedText: String? = null): PrivateApiException {
         val text = cachedText ?: resp.body?.string().orEmpty()
-        val msg = try {
-            gson.fromJson(text, JsonObject::class.java)
-                .getAsJsonObject("error")?.get("message")?.asString
+        var msg: String? = null
+        var code: String? = null
+        try {
+            val err = gson.fromJson(text, JsonObject::class.java).getAsJsonObject("error")
+            if (err != null) {
+                val m = err.get("message")
+                if (m != null && !m.isJsonNull) msg = m.asString
+                val c = err.get("code")
+                if (c != null && !c.isJsonNull) code = c.asString
+            }
         } catch (_: Exception) {
-            null
         }
-        return PrivateApiException(resp.code, msg ?: "HTTP ${resp.code}")
+        return PrivateApiException(resp.code, msg ?: "HTTP ${resp.code}", code)
     }
 }
