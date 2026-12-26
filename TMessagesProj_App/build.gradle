@@ -14,9 +14,14 @@ dependencies {
     baselineProfile project(':baselineprofile')
 }
 
+def sentryConfigured = rootProject.file('sentry.properties').exists() || System.getenv('SENTRY_AUTH_TOKEN') != null
 sentry {
-    uploadNativeSymbols = true
-    includeSourceContext = true
+    autoUpload = sentryConfigured
+    autoUploadProguardMapping = sentryConfigured
+    autoUploadNativeSymbols = sentryConfigured
+    uploadNativeSymbols = sentryConfigured
+    includeSourceContext = sentryConfigured
+    autoUploadSourceContext = sentryConfigured
     additionalSourceDirsForSourceContext = [ '../TMessagesProj/src/main/java' ]
     autoInstallation {
         enabled = false

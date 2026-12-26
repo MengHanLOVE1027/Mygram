@@ -150,8 +150,9 @@ Mygram 是一个基于 **Nekogram（Telegram Android 分支）** 改造的自托
 
 说明：
 
-- 工作流会自动拉取全部 Git 子模块。
-- **默认使用 `ci/prebuilt-native/arm64-v8a/` 中的预编译原生库**（`libtmessages.49.so`、`libtwidget.so`），跳过耗时的 C++/NDK 全量编译，使普通 Java/Kotlin 改动的云端构建缩短到数分钟；修改原生代码后，可在 Actions 页面手动触发并勾选 `build_native`，或本地执行不带 `-PprebuiltNative=true` 的完整构建。
+- 默认模式只拉取构建必需的 `TMessagesProj_Modules/media` 与 `TMessagesProj_Modules/jlatexmath` 子模块（跳过其余 JNI 子模块，节省下载时间），且只安装 `build-tools` 与 `platforms`，无需 NDK/CMake；勾选 `build_native` 时才会拉取全部子模块并安装 NDK/CMake。
+- **默认使用 `ci/prebuilt-native/arm64-v8a/` 中的预编译原生库**（`libtmessages.49.so`、`libtwidget.so`），跳过耗时的 C++/NDK 全量编译，使普通 Java/Kotlin 改动的云端构建显著提速；修改原生代码后，可在 Actions 页面手动触发并勾选 `build_native`，或本地执行不带 `-PprebuiltNative=true` 的完整构建。
+- Sentry 符号/ProGuard/源码上传仅在存在 `sentry.properties` 或 `SENTRY_AUTH_TOKEN` 时启用，未配置时自动跳过，不会导致 Release 构建失败。
 - 未配置签名密钥时，CI 构建会使用仓库内 `ci/debug.keystore` 公共调试密钥签名（仅用于测试，切勿用于正式分发）；正式发布请在仓库 Secrets 中配置签名。
 
 ### 可选 Secrets
