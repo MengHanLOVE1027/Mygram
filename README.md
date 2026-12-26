@@ -151,8 +151,8 @@ Mygram 是一个基于 **Nekogram（Telegram Android 分支）** 改造的自托
 说明：
 
 - 工作流会自动拉取全部 Git 子模块。
+- **默认使用 `ci/prebuilt-native/arm64-v8a/` 中的预编译原生库**（`libtmessages.49.so`、`libtwidget.so`），跳过耗时的 C++/NDK 全量编译，使普通 Java/Kotlin 改动的云端构建缩短到数分钟；修改原生代码后，可在 Actions 页面手动触发并勾选 `build_native`，或本地执行不带 `-PprebuiltNative=true` 的完整构建。
 - 未配置签名密钥时，CI 构建会使用仓库内 `ci/debug.keystore` 公共调试密钥签名（仅用于测试，切勿用于正式分发）；正式发布请在仓库 Secrets 中配置签名。
-- 首次云端构建需要编译原生库，耗时较长；配置了 ccache 与 Gradle 缓存，后续构建会明显加快。
 
 ### 可选 Secrets
 
@@ -186,11 +186,14 @@ sdk.dir=$ANDROID_HOME
 mapsApiKey=
 EOF
 
-# Debug / beta APK
-./gradlew :TMessagesProj_App:assembleDebug --offline
+# Debug / beta APK（使用预编译原生库，最快）
+./gradlew :TMessagesProj_App:assembleDebug -PprebuiltNative=true --offline
 
 # Release APK
-./gradlew :TMessagesProj_App:assembleRelease --offline
+./gradlew :TMessagesProj_App:assembleRelease -PprebuiltNative=true --offline
+
+# 需要从源码编译原生库时去掉 -PprebuiltNative=true
+./gradlew :TMessagesProj_App:assembleDebug --offline
 ```
 
 产物位于 `TMessagesProj_App/build/outputs/apk/{debug,release}/`。

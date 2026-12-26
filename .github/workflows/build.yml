@@ -15,6 +15,11 @@ on:
         description: Name of the uploaded GitHub Actions artifact
         required: true
         type: string
+      build_native:
+        description: Compile native C++ libraries from source instead of using prebuilt libraries
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -42,6 +47,7 @@ jobs:
           distribution: temurin
 
       - name: Set up ccache for native builds
+        if: ${{ inputs.build_native }}
         uses: Chocobo1/setup-ccache-action@v1
         with:
           remove_stale_cache: false
@@ -105,15 +111,23 @@ jobs:
           VERSION_NAME="$(sed -n 's/^APP_VERSION_NAME=//p' gradle.properties | tr -d '\r')"
           VARIANT="${{ inputs.variant }}"
           CHANNEL="${{ inputs.channel }}"
+          BUILD_NATIVE="${{ inputs.build_native }}"
+          NATIVE_ARG=""
+          if [ "${BUILD_NATIVE}" != "true" ]; then
+            echo "Using prebuilt native libraries (ci/prebuilt-native)"
+            NATIVE_ARG="-PprebuiltNative=true"
+          else
+            echo "Building native libraries from source"
+          fi
           DIST_DIR="${RUNNER_TEMP}/dist"
           mkdir -p "${DIST_DIR}"
 
           if [ "${VARIANT}" = "release" ]; then
-            ./gradlew :TMessagesProj_App:assembleRelease --stacktrace
+            ./gradlew :TMessagesProj_App:assembleRelease ${NATIVE_ARG} --stacktrace
             SRC="$(find TMessagesProj_App/build/outputs/apk/release -maxdepth 1 -name '*-arm64-v8a.apk' -print -quit)"
             APK_NAME="Mygram-${VERSION_NAME}-${VERSION_CODE}-arm64-v8a.apk"
           else
-            ./gradlew :TMessagesProj_App:assembleDebug --stacktrace
+            ./gradlew :TMessagesProj_App:assembleDebug ${NATIVE_ARG} --stacktrace
             SRC="$(find TMessagesProj_App/build/outputs/apk/debug -maxdepth 1 -name '*-arm64-v8a.apk' -print -quit)"
             APK_NAME="Mygram-${VERSION_NAME}-${VERSION_CODE}-beta.${GITHUB_RUN_NUMBER}-arm64-v8a.apk"
           fi

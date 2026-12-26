@@ -10,6 +10,8 @@ plugins {
     id 'idea'
 }
 
+def usePrebuiltNative = project.findProperty('prebuiltNative') == 'true'
+
 tlReaders {
     schemaDir = file("$rootDir/TMessagesProj_AppTests/tlscheme")
     tlrpcFile = file("$projectDir/src/main/java/org/telegram/tgnet/TLRPC.java")
@@ -145,9 +147,18 @@ dependencies {
 }
 
 android {
-    externalNativeBuild {
-        cmake {
-            path 'jni/CMakeLists.txt'
+    if (usePrebuiltNative) {
+        // Fast CI path: reuse prebuilt arm64-v8a native libraries instead of compiling C++.
+        sourceSets {
+            main {
+                jniLibs.srcDirs += ["$rootDir/ci/prebuilt-native"]
+            }
+        }
+    } else {
+        externalNativeBuild {
+            cmake {
+                path 'jni/CMakeLists.txt'
+            }
         }
     }
 
@@ -163,17 +174,19 @@ android {
             abiFilters "arm64-v8a"
         }
 
-        externalNativeBuild {
-            cmake {
-                version '3.22.1'
-                arguments '-DANDROID_STL=c++_static', '-DANDROID_PLATFORM=android-23', '-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON'
-                targets 'tmessages.49', 'twidget'
-                System.getenv("PATH").split(File.pathSeparator).any { path ->
-                    var file = Paths.get("${path}${File.separator}ccache${if (OperatingSystem.current().windows) ".exe" else ""}").toFile()
-                    if (file.exists()) {
-                        println("Using ccache ${file.getAbsolutePath()}")
-                        arguments += "-DANDROID_CCACHE=${file.getAbsolutePath()}"
-                        return true
+        if (!usePrebuiltNative) {
+            externalNativeBuild {
+                cmake {
+                    version '3.22.1'
+                    arguments '-DANDROID_STL=c++_static', '-DANDROID_PLATFORM=android-23', '-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON'
+                    targets 'tmessages.49', 'twidget'
+                    System.getenv("PATH").split(File.pathSeparator).any { path ->
+                        var file = Paths.get("${path}${File.separator}ccache${if (OperatingSystem.current().windows) ".exe" else ""}").toFile()
+                        if (file.exists()) {
+                            println("Using ccache ${file.getAbsolutePath()}")
+                            arguments += "-DANDROID_CCACHE=${file.getAbsolutePath()}"
+                            return true
+                        }
                     }
                 }
             }

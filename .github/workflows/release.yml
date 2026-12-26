@@ -10,6 +10,12 @@ on:
       - '.gitignore'
       - '.github/ISSUE_TEMPLATE/**'
   workflow_dispatch:
+    inputs:
+      build_native:
+        description: 从源码编译原生库（默认使用 ci/prebuilt-native 预编译库以加速构建）
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -25,4 +31,5 @@ jobs:
       variant: release
       channel: release
       artifact_name: mygram-release
+      build_native: ${{ inputs.build_native || false }}
     secrets: inherit
