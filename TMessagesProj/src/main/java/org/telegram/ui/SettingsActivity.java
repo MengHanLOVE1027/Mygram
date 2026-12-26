@@ -851,6 +851,9 @@ public class SettingsActivity extends BaseFragment implements NotificationCenter
 
         items.add(UItem.asHeader("Mygram"));
         items.add(SettingCell.Factory.of(26, 0xFF3B82F6, 0xFF2563EB, R.drawable.menu_feature_code, getString(R.string.MygramServers), getString(R.string.MygramServersInfo)));
+        if (isMygramAdmin()) {
+            items.add(SettingCell.Factory.of(29, 0xFF6B7280, 0xFF4B5563, R.drawable.menu_feature_code, getString(R.string.MygramAdminSettings), getString(R.string.MygramAdminSettingsInfo)));
+        }
         items.add(SettingCell.Factory.of(27, 0xFFF45255, 0xFFDF3955, R.drawable.notifications_settings, getString(R.string.MygramNotificationDiagnostics), getString(R.string.MygramNotificationDiagnosticsInfo)));
         items.add(SettingCell.Factory.of(28, 0xFF3BAA6E, 0xFF238A56, R.drawable.menu_feature_code, getString(R.string.MygramCheckUpdate), getString(R.string.MygramCheckUpdateInfo)));
         items.add(UItem.asShadow(null));
@@ -871,6 +874,15 @@ public class SettingsActivity extends BaseFragment implements NotificationCenter
         }
 
         items.add(UItem.asCustomShadow(versionView));
+    }
+
+    private static boolean isMygramAdmin() {
+        try {
+            tw.nekomimi.privatechat.net.PrivateUser user = tw.nekomimi.privatechat.PrivateSession.INSTANCE.user(ApplicationLoader.applicationContext);
+            return user != null && (user.isAdmin() || user.isSuperAdmin());
+        } catch (Throwable ignore) {
+            return false;
+        }
     }
 
     private void presentSettingFragment(BaseFragment fragment) {
@@ -994,6 +1006,9 @@ public class SettingsActivity extends BaseFragment implements NotificationCenter
                 break;
             case 28:
                 tw.nekomimi.privatechat.MygramUpdater.check(getParentActivity(), true);
+                break;
+            case 29:
+                presentSettingFragment(new MygramAdminSettingsActivity());
                 break;
             case 24:
                 MygramLogOverlay.onSettingsClick(getParentActivity());
