@@ -265,9 +265,30 @@ jobs:
           }
 
           author_list() {
-            local range="$1"
+            local base="$1"
+            local head="$2"
             local out
-            out="$(git log --no-merges --pretty=format:'%an' "${range}" 2>/dev/null | sort -u | awk 'NF{printf "%s%s", (n++ ? " " : ""), $0}' || true)"
+            out="$(gh api "repos/${GITHUB_REPOSITORY}/compare/${base}...${head}" \
+              --jq '[.commits[]? | select(.author.login != null and .author.login != "github-actions[bot]") | .author.login] | unique | map("@" + .) | join(" ")' \
+              2>/dev/null || true)"
+            if [ -z "${out}" ]; then
+              out="$(git log --no-merges --pretty=format:'%an' "${base}..${head}" 2>/dev/null | sort -u | awk 'NF{printf "%s@%s", (n++ ? " " : ""), $0}' || true)"
+            fi
+            if [ -z "${out}" ]; then
+              out="（暂无）"
+            fi
+            printf '%s\n' "${out}"
+          }
+
+          author_list_all() {
+            local head="$1"
+            local out
+            out="$(gh api "repos/${GITHUB_REPOSITORY}/commits?sha=${head}&per_page=100" \
+              --jq '[.[]? | select(.author.login != null and .author.login != "github-actions[bot]") | .author.login] | unique | map("@" + .) | join(" ")' \
+              2>/dev/null || true)"
+            if [ -z "${out}" ]; then
+              out="$(git log --no-merges --pretty=format:'%an' "${head}" 2>/dev/null | sort -u | awk 'NF{printf "%s@%s", (n++ ? " " : ""), $0}' || true)"
+            fi
             if [ -z "${out}" ]; then
               out="（暂无）"
             fi
@@ -286,7 +307,7 @@ jobs:
             CUMULATIVE_RANGE="origin/main..${BUILD_SHA}"
             DELTA_COMMITS="$(commit_list "${DELTA_RANGE}")"
             CUMULATIVE_COMMITS="$(commit_list "${CUMULATIVE_RANGE}")"
-            AUTHORS="$(author_list "${CUMULATIVE_RANGE}")"
+            AUTHORS="$(author_list main "${BUILD_SHA}")"
 
             cat > "${NOTES}" <<MYGRAM_NOTES_EOF
           ## 🧪 Beta: ${TAG}
@@ -313,13 +334,14 @@ jobs:
               CHANGES_RANGE="${PREV_RELEASE}..${BUILD_SHA}"
               CHANGES_TITLE="更新内容（${PREV_RELEASE} → ${TAG}）"
               FULL_CHANGELOG="${REPO_URL}/compare/${PREV_RELEASE}...${TAG}"
+              AUTHORS="$(author_list "${PREV_RELEASE}" "${BUILD_SHA}")"
             else
               CHANGES_RANGE="${BUILD_SHA}"
               CHANGES_TITLE="首次正式发布（当前仓库提交记录）"
               FULL_CHANGELOG=""
+              AUTHORS="$(author_list_all "${BUILD_SHA}")"
             fi
             COMMITS="$(commit_list "${CHANGES_RANGE}")"
-            AUTHORS="$(author_list "${CHANGES_RANGE}")"
             PR_LINE=""
             if [ -n "${PR_NUMBER:-}" ]; then
               PR_LINE="- 合并 PR：#${PR_NUMBER}"
