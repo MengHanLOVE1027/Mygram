@@ -176,6 +176,7 @@ jobs:
         shell: bash
         env:
           GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
         run: |
           set -euo pipefail
           BASE_VERSION="$(sed -n 's/^APP_VERSION_NAME=//p' gradle.properties | tr -d '\r' | cut -d- -f1)"
@@ -187,16 +188,21 @@ jobs:
           CHANNEL="${{ inputs.channel }}"
           PREFIX="v${BASE_VERSION}-${CHANNEL}."
 
-          if [ -z "${GPG_PRIVATE_KEY:-}" ]; then
-            echo "GPG_PRIVATE_KEY secret is not configured; cannot sign release tags"
+          if [ -z "${GPG_PRIVATE_KEY:-}" ] || [ -z "${GPG_PASSPHRASE:-}" ]; then
+            echo "GPG_PRIVATE_KEY and GPG_PASSPHRASE secrets are required; cannot sign release tags"
             exit 1
           fi
           export GNUPGHOME="${RUNNER_TEMP}/gnupg"
           rm -rf "${GNUPGHOME}"
           mkdir -p "${GNUPGHOME}"
           chmod 700 "${GNUPGHOME}"
-          printf '%s\n' "${GPG_PRIVATE_KEY}" | gpg --batch --import
-          git config gpg.program gpg
+          printf '%s\n' "${GPG_PRIVATE_KEY}" | gpg --batch --pinentry-mode loopback --passphrase "${GPG_PASSPHRASE}" --import
+          cat > "${RUNNER_TEMP}/gpg-sign" <<'EOF'
+          #!/usr/bin/env bash
+          exec gpg --batch --yes --pinentry-mode loopback --passphrase "${GPG_PASSPHRASE}" "$@"
+          EOF
+          chmod 700 "${RUNNER_TEMP}/gpg-sign"
+          git config gpg.program "${RUNNER_TEMP}/gpg-sign"
           git config gpg.format openpgp
           git config user.name "MengHanLOVE1027"
           git config user.email "2193438288@qq.com"
