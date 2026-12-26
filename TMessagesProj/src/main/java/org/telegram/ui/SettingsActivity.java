@@ -525,12 +525,13 @@ public class SettingsActivity extends BaseFragment implements NotificationCenter
         avatarView.setForUserOrChat(user, avatarDrawable);
         titleView.setText(UserObject.getUserName(user));
         final StringBuilder sb = new StringBuilder();
-        if (user != null) {
+        if (user != null && user.phone != null && !user.phone.isEmpty()) {
             sb.append(PhoneFormat.getInstance().format("+" + user.phone));
         }
         final String username = UserObject.getPublicUsername(user);
-        if (username != null) {
-            sb.append(" • @").append(username);
+        if (username != null && !username.isEmpty()) {
+            if (sb.length() > 0) sb.append(" • ");
+            sb.append('@').append(username);
         }
         subtitleView.setText(sb);
 
@@ -606,6 +607,7 @@ public class SettingsActivity extends BaseFragment implements NotificationCenter
     public void onResume() {
         super.onResume();
         MygramLogOverlay.onSettingsResume(getParentActivity());
+        tw.nekomimi.privatechat.MygramRequestRouter.refreshMe(currentAccount);
         if (listView.adapter != null) {
             listView.adapter.update(false);
         }

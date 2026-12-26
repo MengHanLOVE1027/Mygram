@@ -494,7 +494,7 @@ public class UserInfoActivity extends UniversalFragment implements NotificationC
         } else if (item.id == BUTTON_AI) {
             presentFragment(new ChatbotsActivity());
         } else if (item.id == INFO_PHONE) {
-            showMygramPhoneDialog();
+            presentFragment(new tw.nekomimi.privatechat.MygramPhoneEditFragment());
         } else if (item.id == INFO_EMAIL) {
             showMygramEmailDialog();
         } else if (item.id == INFO_USERNAME) {
@@ -534,6 +534,7 @@ public class UserInfoActivity extends UniversalFragment implements NotificationC
     @Override
     public void onResume() {
         super.onResume();
+        tw.nekomimi.privatechat.MygramRequestRouter.refreshMe(currentAccount);
         syncMygramProfile();
         if (listView != null && listView.adapter != null) {
             listView.adapter.update(true);
