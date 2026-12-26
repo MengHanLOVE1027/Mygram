@@ -241,7 +241,7 @@
           '<div class="brand-mark"><span class="brand-glyph">M</span><span>MYGRAM</span></div>' +
           '<div class="login-hero">' +
             '<h1>把每一段对话，<br><em>妥善收好。</em></h1>' +
-            '<p>Mygram 自托管聊天服务的控制台。管理成员与权限、审阅群组与频道、清理媒体文件，并发布应用更新。</p>' +
+            '<p>Mygram 自托管聊天服务的控制台。管理成员与权限、审阅群组与频道、清理媒体文件。</p>' +
           '</div>' +
           '<div class="login-meta">' +
             '<div><span>服务</span><strong>Mygram Private Server</strong></div>' +

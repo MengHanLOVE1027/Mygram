@@ -38,7 +38,7 @@ bash scripts/gen_cert.sh
 
 - `https://<host>:8080/admin`（或 HTTP 环境下 `http://<host>:8080/admin`）
 
-管理接口挂载在 `/api/v1/admin/*`，包含用户、会话、消息审计、媒体、版本发布和审计日志等能力。
+管理接口挂载在 `/api/v1/admin/*`，包含用户、会话、消息审计、媒体和审计日志等能力。
 
 ## 协议文档
 

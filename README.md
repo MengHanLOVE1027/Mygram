@@ -15,8 +15,8 @@
 Mygram 是一个基于 **Nekogram（Telegram Android 分支）** 改造的自托管即时通讯项目：
 
 - **Android 客户端**：保留 Nekogram 的界面、动画与交互，将网络层替换为自研 **NP/1** 协议（HTTPS REST + WebSocket），不再依赖 Telegram MTProto / Telegram 官方服务器。
-- **Rust 后端**：独立实现的 `nekogram-private-server`，提供注册登录、私聊、群组、频道、媒体、WebSocket 实时事件、应用内更新和管理后台。
-- **自托管**：客户端可配置自己的 Mygram 服务器地址，通过 TLS 证书固定连接后端；内置应用内更新，支持 `release` 与 `beta` 两条发布通道。
+- **Rust 后端**：独立实现的 `nekogram-private-server`，提供注册登录、私聊、群组、频道、媒体、WebSocket 实时事件和管理后台。
+- **自托管**：客户端可配置自己的 Mygram 服务器地址，通过 TLS 证书固定连接后端；应用内更新直接从 GitHub Releases 获取版本并下载安装。
 
 当前版本：**13.4.6（versionCode 7433）**，包名 `tw.nekomimi.nekogram`（debug / beta 为 `tw.nekomimi.nekogram.beta`）。
 
@@ -54,16 +54,16 @@ Mygram 是一个基于 **Nekogram（Telegram Android 分支）** 改造的自托
 - 保留 Nekogram 原有通知推送链路，后台常驻连接与离线消息补偿
 - 通知权限引导与通知诊断页面，适配一加 / ColorOS 等系统
 - Debug 悬浮窗实时日志（实时刷新、可调整大小、临时存储）
-- 管理后台可发布版本并配置更新说明、SHA-256、下载状态
-- 客户端应用内检查 / 下载 / 校验并安装更新
+- 客户端检查更新、下载、校验并安装都由 GitHub Releases 驱动，版本发布通过 GitHub Actions 完成
+- 更新包来自 Release 资产（`update.json` 与按 ABI 拆分的 APK），服务端不再提供版本检查或发版接口
+- 下载更新时校验 SHA-256，支持强制更新与复用已下载的安装包
 - 修复从系统设置允许安装未知应用并返回后不会继续安装的问题，授权后自动拉起系统安装器
-- 已发布版本记录与更新接口 `/api/v1/app/update`
 
 ### 管理后台
 
 - 内嵌 Web 管理后台（`/admin`），现代化页面设计
 - 用户管理、会话列表、消息审计、编辑历史与已删除消息查看
-- 媒体管理、版本发布管理（release / beta）、审计日志
+- 媒体管理、审计日志
 - 系统开关：管理员查看已删除消息、私聊、群聊，删除是否保留原文，编辑历史是否公开等
 - 云端配置存储与同步（`/api/v1/cloud`）
 

@@ -135,19 +135,6 @@ pub fn init_db(conn: &Connection) -> rusqlite::Result<()> {
         );
         CREATE INDEX IF NOT EXISTS idx_audit_logs_created ON audit_logs(id DESC);
 
-        CREATE TABLE IF NOT EXISTS app_versions (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            version_code INTEGER NOT NULL UNIQUE,
-            version_name TEXT NOT NULL,
-            changelog TEXT NOT NULL DEFAULT '',
-            mandatory INTEGER NOT NULL DEFAULT 0,
-            media_id INTEGER,
-            sha256 TEXT NOT NULL DEFAULT '',
-            size INTEGER NOT NULL DEFAULT 0,
-            published INTEGER NOT NULL DEFAULT 1,
-            created_by INTEGER,
-            created_at INTEGER NOT NULL
-        );
         "#,
     )?;
 

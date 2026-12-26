@@ -2583,7 +2583,7 @@
     <string name="MygramAdminSaved">已保存</string>
     <string name="MygramAdminSaveFailed">保存失败：%1$s</string>
     <string name="MygramCheckUpdate">检查更新</string>
-    <string name="MygramCheckUpdateInfo">从当前 Mygram 服务器检测新版本，下载并安装 APK</string>
+    <string name="MygramCheckUpdateInfo">从 GitHub Releases 检测新版本，下载并安装 APK</string>
     <string name="MygramLiveLogs">悬浮窗实时日志</string>
     <string name="MygramLiveLogsInfo">在其他应用上层实时查看运行日志</string>
     <string name="MygramLiveLogsTitle">Mygram 日志</string>

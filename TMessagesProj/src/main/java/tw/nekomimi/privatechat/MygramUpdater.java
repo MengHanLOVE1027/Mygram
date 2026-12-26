@@ -30,6 +30,8 @@ import org.telegram.messenger.AndroidUtilities;
 import org.telegram.messenger.ApplicationLoader;
 import org.telegram.messenger.BuildConfig;
 import org.telegram.messenger.FileLog;
+import org.telegram.messenger.LocaleController;
+import org.telegram.messenger.R;
 import org.telegram.ui.ActionBar.AlertDialog;
 
 import java.io.File;
@@ -41,6 +43,8 @@ import java.net.URI;
 import java.net.URL;
 import java.security.MessageDigest;
 import java.util.ArrayList;
+import java.util.Calendar;
+import java.util.Date;
 import java.util.Locale;
 import java.util.concurrent.TimeUnit;
 
@@ -54,6 +58,7 @@ public final class MygramUpdater {
     private static final String RELEASES_API = "https://api.github.com/repos/" + REPO + "/releases?per_page=30";
     private static final String PREFS = "mygram_updater";
     private static final String KEY_LAST_CHECK = "last_check";
+    private static final String KEY_LAST_SUCCESS = "last_success";
     private static final String KEY_LAST_NOTIFIED = "last_notified_version";
     private static final long CHECK_INTERVAL_MS = 6L * 60L * 60L * 1000L;
     private static InstallPermissionWatcher sPermissionWatcher;
@@ -395,10 +400,23 @@ public final class MygramUpdater {
 
     /** Manual check from Settings. */
     public static void check(Activity activity, boolean manual) {
-        if (activity == null) return;
+        check(activity, manual, null);
+    }
+
+    /**
+     * Checks GitHub Releases for a newer version.
+     *
+     * @param onDone run on the UI thread when the check finishes, whether or not a newer version was found.
+     */
+    public static void check(Activity activity, boolean manual, Runnable onDone) {
+        if (activity == null) {
+            if (onDone != null) onDone.run();
+            return;
+        }
         new Thread(() -> {
             try {
                 UpdateInfo info = fetchUpdate(activity);
+                markCheckSucceeded(activity.getApplicationContext());
                 activity.runOnUiThread(() -> {
                     if (isDead(activity)) return;
                     if (!info.newer || info.url.isEmpty()) {
@@ -419,8 +437,67 @@ public final class MygramUpdater {
                                 pick("无法连接 GitHub Releases：", "Cannot reach GitHub Releases: ") + String.valueOf(t.getMessage()));
                     });
                 }
+            } finally {
+                if (onDone != null) {
+                    activity.runOnUiThread(onDone);
+                }
             }
         }, "MygramUpdateCheck").start();
+    }
+
+    private static void markCheckSucceeded(Context context) {
+        prefs(context.getApplicationContext()).edit().putLong(KEY_LAST_SUCCESS, System.currentTimeMillis()).apply();
+    }
+
+    /** Time of the last successful GitHub Releases check, or 0. */
+    public static long lastCheckTime(Context context) {
+        return prefs(context.getApplicationContext()).getLong(KEY_LAST_SUCCESS, 0L);
+    }
+
+    /** Formats the last successful check for the settings subtitles. */
+    public static String formatLastCheck(Context context) {
+        long date = lastCheckTime(context);
+        long installedAt;
+        try {
+            PackageInfo pInfo = context.getPackageManager().getPackageInfo(context.getPackageName(), 0);
+            installedAt = pInfo.lastUpdateTime;
+        } catch (Exception e) {
+            installedAt = 0;
+        }
+        if (date <= installedAt) {
+            return LocaleController.formatString(R.string.LastUpdateNever);
+        }
+        try {
+            Calendar rightNow = Calendar.getInstance();
+            int day = rightNow.get(Calendar.DAY_OF_YEAR);
+            int year = rightNow.get(Calendar.YEAR);
+            rightNow.setTimeInMillis(date);
+            int dateDay = rightNow.get(Calendar.DAY_OF_YEAR);
+            int dateYear = rightNow.get(Calendar.YEAR);
+            if (dateDay == day && year == dateYear) {
+                if (Math.abs(System.currentTimeMillis() - date) < 60000L) {
+                    return LocaleController.formatString(R.string.LastUpdateRecently);
+                }
+                return LocaleController.formatString(R.string.LastUpdateFormatted, LocaleController.formatString(R.string.TodayAtFormatted,
+                        LocaleController.getInstance().getFormatterDay().format(new Date(date))));
+            } else if (dateDay + 1 == day && year == dateYear) {
+                return LocaleController.formatString(R.string.LastUpdateFormatted, LocaleController.formatString(R.string.YesterdayAtFormatted,
+                        LocaleController.getInstance().getFormatterDay().format(new Date(date))));
+            } else if (Math.abs(System.currentTimeMillis() - date) < 31536000000L) {
+                String format = LocaleController.formatString(R.string.formatDateAtTime,
+                        LocaleController.getInstance().getFormatterDayMonth().format(new Date(date)),
+                        LocaleController.getInstance().getFormatterDay().format(new Date(date)));
+                return LocaleController.formatString(R.string.LastUpdateDateFormatted, format);
+            } else {
+                String format = LocaleController.formatString(R.string.formatDateAtTime,
+                        LocaleController.getInstance().getFormatterYear().format(new Date(date)),
+                        LocaleController.getInstance().getFormatterDay().format(new Date(date)));
+                return LocaleController.formatString(R.string.LastUpdateDateFormatted, format);
+            }
+        } catch (Exception e) {
+            FileLog.e(e);
+        }
+        return "LOC_ERR";
     }
 
     /** Startup check from the main UI: throttled, and auto-prompts at most once per installed version. */
@@ -437,6 +514,7 @@ public final class MygramUpdater {
         new Thread(() -> {
             try {
                 UpdateInfo info = fetchUpdate(app);
+                markCheckSucceeded(app);
                 if (!info.newer || info.url.isEmpty()) {
                     sAutoChecking = false;
                     return;
