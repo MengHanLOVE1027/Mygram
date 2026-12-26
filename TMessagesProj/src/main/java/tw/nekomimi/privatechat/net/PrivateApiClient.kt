@@ -529,16 +529,83 @@ class PrivateApiClient @JvmOverloads constructor(
     }
 
     // ---------- end-to-end encryption helpers ----------
+    private fun uploadKey(pub: String) {
+        if (pub.isEmpty()) return
+        call("PUT", "/keys", mapOf("publicKey" to pub), JsonObject::class.java)
+        keyUploaded = true
+    }
+
     private fun ensureKeyUploaded() {
         if (keyUploaded) return
-        val pub = MygramE2ee.publicKey()
-        if (pub.isEmpty()) return
         try {
-            call("PUT", "/keys", mapOf("publicKey" to pub), JsonObject::class.java)
-            keyUploaded = true
+            uploadKey(MygramE2ee.publicKey())
         } catch (e: Exception) {
             FileLog.e("MygramE2ee key upload failed: " + e.message)
         }
+    }
+
+    /**
+     * After login/register, restore the password-encrypted device identity backup if this is a
+     * fresh install, otherwise back up the existing local identity, then upload the public key.
+     * Must be called on a background thread before the authenticated UI starts fetching messages.
+     */
+    fun prepareE2eeAfterAuth(uid: Long, password: String) {
+        if (uid <= 0L || password.isNullOrEmpty()) return
+        try {
+            var hasLocal = MygramE2ee.hasLocalIdentity(uid)
+            if (!hasLocal) {
+                var backup: String? = null
+                try {
+                    backup = cloudGet(MygramE2ee.BACKUP_CLOUD_KEY)
+                } catch (e: Exception) {
+                    FileLog.e("MygramE2ee backup fetch failed: " + e.message)
+                }
+                if (!backup.isNullOrBlank()) {
+                    try {
+                        if (MygramE2ee.restoreIdentityFromBackup(uid, password, backup)) {
+                            hasLocal = true
+                            FileLog.d("MygramE2ee: restored identity backup for uid=" + uid)
+                        }
+                    } catch (e: Exception) {
+                        FileLog.e("MygramE2ee backup restore failed: " + e.message)
+                    }
+                }
+            }
+            if (!hasLocal) {
+                val id = MygramE2ee.identityForUid(uid)
+                if (id == null) {
+                    FileLog.e("MygramE2ee: failed to create device identity for uid=" + uid)
+                    return
+                }
+            }
+            try {
+                uploadKey(MygramE2ee.publicKeyForUid(uid))
+            } catch (e: Exception) {
+                FileLog.e("MygramE2ee key upload failed: " + e.message)
+            }
+            try {
+                uploadE2eeBackup(uid, password)
+            } catch (e: Exception) {
+                FileLog.e("MygramE2ee backup upload failed: " + e.message)
+            }
+        } catch (t: Throwable) {
+            FileLog.e("MygramE2ee prepare failed: " + t.message)
+        }
+    }
+
+    /** Encrypts the local identity with the account password and stores it in cloud storage. */
+    fun uploadE2eeBackup(uid: Long, password: String) {
+        val pub = MygramE2ee.publicKeyForUid(uid)
+        if (pub.isNotEmpty()) {
+            try {
+                uploadKey(pub)
+            } catch (e: Exception) {
+                FileLog.e("MygramE2ee key upload failed: " + e.message)
+            }
+        }
+        val backup = MygramE2ee.buildIdentityBackup(uid, password)
+        cloudSet(MygramE2ee.BACKUP_CLOUD_KEY, backup)
+        MygramE2ee.markBackupSynced(uid)
     }
 
     private fun encryptForChat(chatId: Long, text: String, mediaKey: String?, videoMediaKey: String? = null): String {

@@ -158,7 +158,7 @@ Mygram 是一个基于 **Nekogram（Telegram Android 分支）** 改造的自托
 
 - 每次推送到 `dev` 都会对应一个 `v<基准版本>-beta.N` 预发布版本；Beta 说明中的“累计更新”始终包含当前 Beta 周期（`main...dev`）的全部改动，因此 `beta.2` 的说明会包含 `beta.1` 的修改内容，`beta.3` 会包含 `beta.1 + beta.2`，后续依次累积。
 - Release 说明会记录本次编译的完整 commit SHA、短 SHA、提交列表与贡献者；清理旧发版后首次正式发布为 `v13.4.6-release.1`。
-- 已有的旧 Releases、Tags 与 Actions 运行记录已清理，版本编号从 `.1` 重新开始；应用版本名已从 `13.4.6-v33` 改为 `13.4.6`，安装包内显示版本同步为 `13.4.6`。
+- 应用内的版本号与发布 Tag 保持一致：每次构建由工作流解析下一个 `v<基准版本>-beta.N` 或 `v<基准版本>-release.N`，并通过 Gradle 参数注入 `APP_VERSION_NAME` / `TG_APP_VERSION_NAME` 与 APK `versionName`（例如 `v13.4.6-beta.1`、`v13.4.6-release.1`）。
 - 默认模式只拉取构建必需的 `TMessagesProj_Modules/media` 与 `TMessagesProj_Modules/jlatexmath` 子模块（跳过其余 JNI 子模块，节省下载时间），且只安装 `build-tools` 与 `platforms`，无需 NDK/CMake；勾选 `build_native` 时才会拉取全部子模块并安装 NDK/CMake。
 - **默认使用 `ci/prebuilt-native/arm64-v8a/` 中的预编译原生库**（`libtmessages.49.so`、`libtwidget.so`），跳过耗时的 C++/NDK 全量编译，使普通 Java/Kotlin 改动的云端构建显著提速；修改原生代码后，可在 Actions 页面手动触发并勾选 `build_native`，或本地执行不带 `-PprebuiltNative=true` 的完整构建。
 - Sentry 符号/ProGuard/源码上传仅在存在 `sentry.properties` 或 `SENTRY_AUTH_TOKEN` 时启用，未配置时自动跳过，不会导致 Release 构建失败。

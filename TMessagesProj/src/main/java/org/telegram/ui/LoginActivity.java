@@ -1750,16 +1750,18 @@ public class LoginActivity extends BaseFragment implements NotificationCenter.No
     private void performMygramAuth(MygramServerLoginView view) {
         final String serverUrl = tw.nekomimi.privatechat.PrivateSession.INSTANCE.normalizeBaseUrl(view.getServerUrl());
         final boolean register = view.isRegisterMode();
+        final String password = view.getPassword();
         showEditDoneProgress(true, true);
         Utilities.globalQueue.postRunnable(() -> {
             try {
                 tw.nekomimi.privatechat.net.PrivateApiClient client = new tw.nekomimi.privatechat.net.PrivateApiClient(serverUrl);
                 tw.nekomimi.privatechat.net.PrivateAuthResult result;
                 if (register) {
-                    result = client.register(view.getUsername(), view.getPassword(), view.getDisplayName(), view.getInviteCode(), view.getEmail(), view.getPhone());
+                    result = client.register(view.getUsername(), password, view.getDisplayName(), view.getInviteCode(), view.getEmail(), view.getPhone());
                 } else {
-                    result = client.login(view.getLoginIdentifier(), view.getPassword());
+                    result = client.login(view.getLoginIdentifier(), password);
                 }
+                client.prepareE2eeAfterAuth(result.getUser().getId(), password);
                 AndroidUtilities.runOnUIThread(() -> {
                     tw.nekomimi.privatechat.PrivateSession.INSTANCE.saveAuth(ApplicationLoader.applicationContext, serverUrl, result);
                     view.setBusy(false);

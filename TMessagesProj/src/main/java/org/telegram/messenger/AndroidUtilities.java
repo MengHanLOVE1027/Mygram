@@ -6770,7 +6770,15 @@ public class AndroidUtilities {
             PackageInfo pInfo = ApplicationLoader.applicationContext.getPackageManager().getPackageInfo(ApplicationLoader.applicationContext.getPackageName(), 0);
             int code = pInfo.versionCode / 10;
             String abi = BuildConfig.BUILD_TYPE + " " + Build.SUPPORTED_ABIS[0];
-            return formatString(R.string.NekogramVersion, String.format(Locale.US, "v%s (%d) %s", pInfo.versionName, code, abi), String.format(Locale.US, "v%s (%d)", BuildVars.BUILD_VERSION_STRING, BuildConfig.BUILD_VERSION), "@Duang");
+            String versionName = pInfo.versionName == null ? "unknown" : pInfo.versionName;
+            if (!versionName.startsWith("v") && !versionName.startsWith("V")) {
+                versionName = "v" + versionName;
+            }
+            String buildVersion = BuildVars.BUILD_VERSION_STRING == null ? "unknown" : BuildVars.BUILD_VERSION_STRING;
+            if (!buildVersion.startsWith("v") && !buildVersion.startsWith("V")) {
+                buildVersion = "v" + buildVersion;
+            }
+            return formatString(R.string.NekogramVersion, String.format(Locale.US, "%s (%d) %s", versionName, code, abi), String.format(Locale.US, "%s (%d)", buildVersion, BuildConfig.BUILD_VERSION), "@Duang");
         } catch (Exception e) {
             FileLog.e(e);
         }

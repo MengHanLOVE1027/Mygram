@@ -135,6 +135,13 @@ public final class MygramUpdater {
         }
     }
 
+    private static String versionLabel(String name) {
+        String s = name == null ? "" : name.trim();
+        if (s.isEmpty()) return "";
+        if (s.startsWith("v") || s.startsWith("V")) return s;
+        return "v" + s;
+    }
+
     /** Manual check from Settings or the update notification. */
     public static void check(Activity activity, boolean manual) {
         if (activity == null) return;
@@ -145,8 +152,8 @@ public final class MygramUpdater {
                     if (isDead(activity)) return;
                     if (!info.updateAvailable || info.versionCode <= BuildConfig.BUILD_VERSION || info.url.isEmpty()) {
                         if (manual) showMessage(activity, pick("已是最新版本", "Up to date"),
-                                pick("当前版本 " + BuildConfig.BUILD_VERSION_STRING + "（" + BuildConfig.BUILD_VERSION + "）已是最新。",
-                                        "Current version " + BuildConfig.BUILD_VERSION_STRING + " (" + BuildConfig.BUILD_VERSION + ") is up to date."));
+                                pick("当前版本 " + versionLabel(BuildConfig.BUILD_VERSION_STRING) + "（" + BuildConfig.BUILD_VERSION + "）已是最新。",
+                                        "Current version " + versionLabel(BuildConfig.BUILD_VERSION_STRING) + " (" + BuildConfig.BUILD_VERSION + ") is up to date."));
                         return;
                     }
                     showUpdateDialog(activity, info);
@@ -210,7 +217,7 @@ public final class MygramUpdater {
                     ? new Notification.Builder(context, UPDATE_CHANNEL_ID)
                     : new Notification.Builder(context);
             builder.setSmallIcon(R.drawable.notification)
-                    .setContentTitle(pick("发现新版本 v" + info.versionName, "New version v" + info.versionName))
+                    .setContentTitle(pick("发现新版本 " + versionLabel(info.versionName), "New version " + versionLabel(info.versionName)))
                     .setContentText(pick("点击查看更新内容并安装", "Tap to view changes and install"))
                     .setAutoCancel(true)
                     .setContentIntent(pending);
@@ -233,7 +240,7 @@ public final class MygramUpdater {
     private static void showUpdateDialog(Activity activity, UpdateInfo info) {
         final boolean[] proceeding = new boolean[]{false};
         AlertDialog.Builder builder = new AlertDialog.Builder(activity);
-        builder.setTitle(pick("发现新版本 v" + info.versionName, "New version v" + info.versionName));
+        builder.setTitle(pick("发现新版本 " + versionLabel(info.versionName), "New version " + versionLabel(info.versionName)));
         StringBuilder msg = new StringBuilder();
         if (info.size > 0) {
             msg.append(pick("安装包大小：", "Package size: ")).append(formatBytes(info.size)).append("\n");

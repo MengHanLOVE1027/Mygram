@@ -21,6 +21,7 @@ import java.security.MessageDigest;
 import java.security.PrivateKey;
 import java.security.PublicKey;
 import java.security.SecureRandom;
+import java.security.Signature;
 import java.security.spec.ECGenParameterSpec;
 import java.security.spec.PKCS8EncodedKeySpec;
 import java.security.spec.X509EncodedKeySpec;
@@ -30,6 +31,7 @@ import java.util.Map;
 
 import javax.crypto.Cipher;
 import javax.crypto.KeyAgreement;
+import javax.crypto.Mac;
 import javax.crypto.spec.GCMParameterSpec;
 import javax.crypto.spec.SecretKeySpec;
 
@@ -39,17 +41,24 @@ import tw.nekomimi.privatechat.net.PrivateUser;
  * Mygram end-to-end encryption (v1).
  *
  * Identity keys are ECDH P-256 key pairs generated on the device; private keys never leave
- * the device. Each message gets a random AES-256-GCM key; that key is wrapped separately for
- * every chat member with an ECDH-derived key-encryption key. The server only stores public
- * keys and ciphertext envelopes ("mg1:..."), so it cannot decrypt message text or media.
+ * the device unencrypted. Each message gets a random AES-256-GCM key; that key is wrapped
+ * separately for every chat member with an ECDH-derived key-encryption key. The server only
+ * stores public keys, ciphertext envelopes ("mg1:...") and a password-encrypted identity
+ * backup, so it cannot decrypt message text or media.
  */
 public final class MygramE2ee {
     public static final String PREFIX = "mg1:";
+    /** Cloud storage key holding the password-encrypted identity backup. */
+    public static final String BACKUP_CLOUD_KEY = "mygram.e2ee.identity.v1";
     private static final String PREFS = "mygram_e2ee";
     private static final String MEDIA_PREFS = "mygram_e2ee_media";
+    private static final String BACKUP_PREFS = "mygram_e2ee_backup";
     private static final String AAD_ENVELOPE = "mygram-e2ee-v1";
     private static final String AAD_WRAP = "mygram-e2ee-wrap-v1";
     private static final String AAD_MEDIA = "mygram-e2ee-media-v1";
+    private static final String AAD_BACKUP = "mygram-e2ee-backup-v1";
+    private static final String BACKUP_KDF = "pbkdf2-hmac-sha256";
+    private static final int BACKUP_ITERATIONS = 120000;
     private static final byte[] MEDIA_MAGIC = new byte[]{'M', 'Y', 'G', '1'};
     private static final Object LOCK = new Object();
     private static final SecureRandom RNG = new SecureRandom();
@@ -100,9 +109,12 @@ public final class MygramE2ee {
     }
 
     public static Identity identity() {
+        return identityForUid(currentUid());
+    }
+
+    public static Identity identityForUid(long uid) {
         Context ctx = ApplicationLoader.applicationContext;
         if (ctx == null) return null;
-        long uid = currentUid();
         synchronized (LOCK) {
             if (cached != null && (uid <= 0 || cached.uid == uid)) return cached;
             try {
@@ -137,11 +149,155 @@ public final class MygramE2ee {
         }
     }
 
+    public static boolean hasLocalIdentity(long uid) {
+        if (uid <= 0) return false;
+        Context ctx = ApplicationLoader.applicationContext;
+        if (ctx == null) return false;
+        SharedPreferences p = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        return p.getLong("uid", 0L) == uid
+                && !p.getString("priv", "").isEmpty()
+                && !p.getString("pub", "").isEmpty();
+    }
+
+    public static String publicKeyForUid(long uid) {
+        Identity id = identityForUid(uid);
+        return id == null ? "" : id.publicKey;
+    }
+
     private static Identity loadIdentity(long uid, String privB, String pubB) throws Exception {
         KeyFactory kf = KeyFactory.getInstance("EC");
         PrivateKey priv = kf.generatePrivate(new PKCS8EncodedKeySpec(Base64.decode(privB, Base64.NO_WRAP)));
         PublicKey pub = kf.generatePublic(new X509EncodedKeySpec(Base64.decode(pubB, Base64.NO_WRAP)));
         return new Identity(uid, priv, pub, "ec1:" + pubB);
+    }
+
+    // ---------- password-encrypted identity backup / recovery ----------
+
+    private static byte[] deriveBackupKey(String password, byte[] salt, int iterations) throws Exception {
+        byte[] pw = password.getBytes(StandardCharsets.UTF_8);
+        Mac mac = Mac.getInstance("HmacSHA256");
+        mac.init(new SecretKeySpec(pw.length == 0 ? new byte[]{0} : pw, "HmacSHA256"));
+        mac.update(salt);
+        mac.update(new byte[]{0, 0, 0, 1});
+        byte[] u = mac.doFinal();
+        byte[] out = u.clone();
+        for (int i = 1; i < iterations; i++) {
+            u = mac.doFinal(u);
+            for (int j = 0; j < out.length; j++) out[j] ^= u[j];
+        }
+        return out;
+    }
+
+    private static void verifyKeyPair(PrivateKey priv, PublicKey pub) throws Exception {
+        byte[] challenge = "mygram-e2ee-key-check".getBytes(StandardCharsets.UTF_8);
+        Signature signer = Signature.getInstance("SHA256withECDSA");
+        signer.initSign(priv);
+        signer.update(challenge);
+        byte[] sig = signer.sign();
+        Signature verifier = Signature.getInstance("SHA256withECDSA");
+        verifier.initVerify(pub);
+        verifier.update(challenge);
+        if (!verifier.verify(sig)) throw new IOException("identity key pair mismatch");
+    }
+
+    /** Encrypts the current local identity private key with the account password. */
+    public static String buildIdentityBackup(long uid, String password) throws Exception {
+        if (uid <= 0) throw new IOException("invalid uid");
+        if (password == null || password.isEmpty()) throw new IOException("missing account password");
+        Identity id = identityForUid(uid);
+        if (id == null || id.uid != uid) throw new IOException("missing local identity key");
+        JsonObject payload = new JsonObject();
+        payload.addProperty("uid", uid);
+        payload.addProperty("priv", Base64.encodeToString(id.priv.getEncoded(), Base64.NO_WRAP));
+        payload.addProperty("pub", id.publicKey);
+
+        byte[] salt = randomBytes(16);
+        byte[] iv = randomBytes(12);
+        byte[] key = deriveBackupKey(password, salt, BACKUP_ITERATIONS);
+        byte[] ct = gcmEncrypt(key, iv, payload.toString().getBytes(StandardCharsets.UTF_8), AAD_BACKUP);
+
+        JsonObject backup = new JsonObject();
+        backup.addProperty("v", 1);
+        backup.addProperty("kdf", BACKUP_KDF);
+        backup.addProperty("iter", BACKUP_ITERATIONS);
+        backup.addProperty("salt", b64u(salt));
+        backup.addProperty("iv", b64u(iv));
+        backup.addProperty("ct", b64u(ct));
+        return backup.toString();
+    }
+
+    /** Restores the device identity from a password-encrypted backup and persists it locally. */
+    public static boolean restoreIdentityFromBackup(long uid, String password, String backupJson) throws Exception {
+        if (uid <= 0) throw new IOException("invalid uid");
+        if (password == null || password.isEmpty()) throw new IOException("missing account password");
+        if (backupJson == null || backupJson.isEmpty()) return false;
+        JsonObject backup = JsonParser.parseString(backupJson).getAsJsonObject();
+        if (optInt(backup, "v") != 1) throw new IOException("unsupported backup version");
+        if (!BACKUP_KDF.equals(optString(backup, "kdf"))) throw new IOException("unsupported backup KDF");
+        int iterations = optInt(backup, "iter");
+        if (iterations < 10000 || iterations > 2000000) throw new IOException("invalid backup iterations");
+        byte[] salt = b64uDecode(optString(backup, "salt"));
+        byte[] iv = b64uDecode(optString(backup, "iv"));
+        byte[] ct = b64uDecode(optString(backup, "ct"));
+        if (salt.length < 8 || iv.length != 12 || ct.length < 16) throw new IOException("invalid backup data");
+        byte[] key = deriveBackupKey(password, salt, iterations);
+        byte[] plain = gcmDecrypt(key, iv, ct, AAD_BACKUP);
+        JsonObject payload = JsonParser.parseString(new String(plain, StandardCharsets.UTF_8)).getAsJsonObject();
+        if (optLong(payload, "uid") != uid) throw new IOException("backup belongs to another account");
+        String privB = optString(payload, "priv");
+        String pub = optString(payload, "pub");
+        if (privB.isEmpty() || !pub.startsWith("ec1:")) throw new IOException("invalid backup identity");
+        String pubB = pub.substring(4);
+        KeyFactory kf = KeyFactory.getInstance("EC");
+        PrivateKey priv = kf.generatePrivate(new PKCS8EncodedKeySpec(Base64.decode(privB, Base64.NO_WRAP)));
+        PublicKey pubKey = kf.generatePublic(new X509EncodedKeySpec(Base64.decode(pubB, Base64.NO_WRAP)));
+        verifyKeyPair(priv, pubKey);
+
+        Context ctx = ApplicationLoader.applicationContext;
+        if (ctx == null) throw new IOException("application context unavailable");
+        synchronized (LOCK) {
+            ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+                    .putLong("uid", uid)
+                    .putString("priv", privB)
+                    .putString("pub", pubB)
+                    .apply();
+            cached = new Identity(uid, priv, pubKey, "ec1:" + pubB);
+        }
+        FileLog.d("MygramE2ee: restored device identity key for uid=" + uid);
+        return true;
+    }
+
+    public static void markBackupSynced(long uid) {
+        if (uid <= 0) return;
+        Context ctx = ApplicationLoader.applicationContext;
+        if (ctx == null) return;
+        ctx.getSharedPreferences(BACKUP_PREFS, Context.MODE_PRIVATE)
+                .edit().putLong("uid", uid).putLong("at", System.currentTimeMillis()).apply();
+    }
+
+    public static boolean isBackupSynced(long uid) {
+        if (uid <= 0) return false;
+        Context ctx = ApplicationLoader.applicationContext;
+        if (ctx == null) return false;
+        return ctx.getSharedPreferences(BACKUP_PREFS, Context.MODE_PRIVATE).getLong("uid", 0L) == uid;
+    }
+
+    private static int optInt(JsonObject o, String key) {
+        try {
+            JsonElement e = o.get(key);
+            return e == null || e.isJsonNull() ? 0 : e.getAsInt();
+        } catch (Throwable t) {
+            return 0;
+        }
+    }
+
+    private static long optLong(JsonObject o, String key) {
+        try {
+            JsonElement e = o.get(key);
+            return e == null || e.isJsonNull() ? 0L : e.getAsLong();
+        } catch (Throwable t) {
+            return 0L;
+        }
     }
 
     public static String publicKey() {

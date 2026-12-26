@@ -132,13 +132,36 @@ jobs:
 
           chmod +x gradlew
 
+      - name: Resolve build version
+        id: version
+        shell: bash
+        run: |
+          set -euo pipefail
+          APP_NAME="$(sed -n 's/^APP_VERSION_NAME=//p' gradle.properties | tr -d '\r')"
+          BASE_VERSION="${APP_NAME%%-*}"
+          if [ -z "${BASE_VERSION}" ]; then
+            echo "APP_VERSION_NAME is missing from gradle.properties"
+            exit 1
+          fi
+          CHANNEL="${{ inputs.channel }}"
+          PREFIX="v${BASE_VERSION}-${CHANNEL}."
+          git fetch origin '+refs/heads/*:refs/remotes/origin/*' --tags --force
+          MAX_N="$(git ls-remote --tags --refs origin "refs/tags/${PREFIX}*" \
+            | sed -n "s#.*refs/tags/${PREFIX}\\([0-9][0-9]*\\)\$#\\1#p" \
+            | sort -n | tail -n1 || true)"
+          N=$(( ${MAX_N:-0} + 1 ))
+          TAG="v${BASE_VERSION}-${CHANNEL}.${N}"
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+          echo "base_version=${BASE_VERSION}" >> "${GITHUB_OUTPUT}"
+          echo "Resolved build version: ${TAG}"
+
       - name: Build APK
         id: build
         shell: bash
         run: |
           set -euo pipefail
           VERSION_CODE="$(sed -n 's/^APP_VERSION_CODE=//p' gradle.properties | tr -d '\r')"
-          VERSION_NAME="$(sed -n 's/^APP_VERSION_NAME=//p' gradle.properties | tr -d '\r')"
+          VERSION_NAME="${{ steps.version.outputs.tag }}"
           VARIANT="${{ inputs.variant }}"
           BUILD_NATIVE="${{ inputs.build_native }}"
           NATIVE_ARG=""
@@ -150,10 +173,10 @@ jobs:
           fi
 
           if [ "${VARIANT}" = "release" ]; then
-            ./gradlew :TMessagesProj_App:assembleRelease ${NATIVE_ARG} --stacktrace
+            ./gradlew :TMessagesProj_App:assembleRelease ${NATIVE_ARG} -PAPP_VERSION_NAME="${VERSION_NAME}" -PTG_APP_VERSION_NAME="${VERSION_NAME}" --stacktrace
             SRC="$(find TMessagesProj_App/build/outputs/apk/release -maxdepth 1 -name '*-arm64-v8a.apk' -print -quit)"
           else
-            ./gradlew :TMessagesProj_App:assembleDebug ${NATIVE_ARG} --stacktrace
+            ./gradlew :TMessagesProj_App:assembleDebug ${NATIVE_ARG} -PAPP_VERSION_NAME="${VERSION_NAME}" -PTG_APP_VERSION_NAME="${VERSION_NAME}" --stacktrace
             SRC="$(find TMessagesProj_App/build/outputs/apk/debug -maxdepth 1 -name '*-arm64-v8a.apk' -print -quit)"
           fi
 
@@ -179,14 +202,12 @@ jobs:
           GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
         run: |
           set -euo pipefail
-          BASE_VERSION="$(sed -n 's/^APP_VERSION_NAME=//p' gradle.properties | tr -d '\r' | cut -d- -f1)"
-          if [ -z "${BASE_VERSION}" ]; then
-            echo "APP_VERSION_NAME is missing from gradle.properties"
+          BASE_VERSION="${{ steps.version.outputs.base_version }}"
+          TAG="${{ steps.version.outputs.tag }}"
+          if [ -z "${BASE_VERSION}" ] || [ -z "${TAG}" ]; then
+            echo "Resolved build version is missing"
             exit 1
           fi
-
-          CHANNEL="${{ inputs.channel }}"
-          PREFIX="v${BASE_VERSION}-${CHANNEL}."
 
           if [ -z "${GPG_PRIVATE_KEY:-}" ] || [ -z "${GPG_PASSPHRASE:-}" ]; then
             echo "GPG_PRIVATE_KEY and GPG_PASSPHRASE secrets are required; cannot sign release tags"
@@ -211,26 +232,15 @@ jobs:
           git config tag.gpgsign true
           git fetch origin '+refs/heads/*:refs/remotes/origin/*' --tags --force
 
-          MAX_N="$(git ls-remote --tags --refs origin "refs/tags/${PREFIX}*" \
-            | sed -n "s#.*refs/tags/${PREFIX}\\([0-9][0-9]*\\)\$#\\1#p" \
-            | sort -n | tail -n1 || true)"
-          N=$(( ${MAX_N:-0} + 1 ))
-          TAG=""
-          for attempt in $(seq 1 50); do
-            while git ls-remote --exit-code --tags origin "refs/tags/${PREFIX}${N}" >/dev/null 2>&1; do
-              N=$((N + 1))
-            done
-            CANDIDATE="v${BASE_VERSION}-${CHANNEL}.${N}"
-            git tag -s "${CANDIDATE}" -m "Mygram ${CANDIDATE}" HEAD
-            if git push origin "refs/tags/${CANDIDATE}" >/dev/null 2>&1; then
-              TAG="${CANDIDATE}"
-              break
-            fi
-            git tag -d "${CANDIDATE}" >/dev/null 2>&1 || true
-            N=$((N + 1))
-          done
-          if [ -z "${TAG}" ]; then
-            echo "Failed to allocate a unique release tag"
+          if git ls-remote --exit-code --tags origin "refs/tags/${TAG}" >/dev/null 2>&1; then
+            echo "Tag ${TAG} was already allocated by another run; refusing to publish a mismatched versionName"
+            exit 1
+          fi
+          git tag -d "${TAG}" >/dev/null 2>&1 || true
+          git tag -s "${TAG}" -m "Mygram ${TAG}" HEAD
+          if ! git push origin "refs/tags/${TAG}" >/dev/null 2>&1; then
+            echo "Failed to push release tag ${TAG}"
+            git tag -d "${TAG}" >/dev/null 2>&1 || true
             exit 1
           fi
           echo "Allocated tag: ${TAG}"
