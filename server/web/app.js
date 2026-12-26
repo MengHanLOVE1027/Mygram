@@ -73,10 +73,8 @@
     logsTotal: 0,
     logsAction: '',
     logsOffset: 0,
-    versions: [],
     settings: null,
     sidebarOpen: false,
-    upload: { file: null, busy: false, progress: 0 }
   };
   try {
     S.user = JSON.parse(localStorage.getItem('mygram_admin_user') || 'null');
@@ -296,7 +294,6 @@
       { id: 'media', label: '媒体库', icon: 'image' }
     ] },
     { group: '运营', items: [
-      { id: 'versions', label: '版本发布', icon: 'rocket' },
       { id: 'logs', label: '审计日志', icon: 'scroll' }
     ] },
     { group: '系统', items: [ { id: 'settings', label: '设置', icon: 'settings' } ] }
@@ -311,7 +308,6 @@
         return { eyebrow: '内容 / CONVERSATIONS', title: '聊天记录', sub: '所有私聊、群组与频道的消息与资料' };
       case 'media': return { eyebrow: '内容 / MEDIA LIBRARY', title: '媒体库', sub: '浏览、预览与清理用户上传的图片、视频与文件' };
       case 'logs': return { eyebrow: '运营 / AUDIT TRAIL', title: '审计日志', sub: '管理员操作记录与关键事件追踪' };
-      case 'versions': return { eyebrow: '运营 / RELEASES', title: '版本发布', sub: '上传新的 APK，发布与管理客户端自动更新' };
       case 'settings': return { eyebrow: '系统 / SETTINGS', title: '设置', sub: '审计可见性、删除策略与证书配置' };
       default: return { eyebrow: 'WORKBENCH', title: '概览', sub: '' };
     }
@@ -384,7 +380,6 @@
       case 'chats': html += S.chatId ? renderChatDetail() : renderChats(); break;
       case 'media': html += renderMedia(); break;
       case 'logs': html += renderLogs(); break;
-      case 'versions': html += renderVersions(); break;
       case 'settings': html += renderSettings(); break;
       default: html += renderOverview();
     }
@@ -471,7 +466,7 @@
           '<div class="card stat-card slate">' +
             '<div class="stat-label"><span>媒体文件</span>' + icon('image', 15) + '</div>' +
             '<div class="stat-value">' + (o.media || 0) + '</div>' +
-            '<div class="stat-sub"><span>占用空间 <b>' + fmtBytes(o.mediaBytes) + '</b></span><span>已发布版本 <b>' + (o.publishedVersions || 0) + '</b></span></div>' +
+            '<div class="stat-sub"><span>占用空间 <b>' + fmtBytes(o.mediaBytes) + '</b></span></div>' +
           '</div>' +
         '</div>' +
 
@@ -564,7 +559,7 @@
         '<div class="modal-body">' +
           '<div class="field"><label for="ue-name">显示名称</label><input class="input" id="ue-name" name="displayName" value="' + escAttr(u.displayName || '') + '" maxlength="64" required></div>' +
           '<div class="switch-row"><div><div class="title">管理员</div><div class="desc">可登录管理后台查看聊天记录与媒体库。</div></div><label class="switch"><input id="ue-admin" name="isAdmin" type="checkbox"' + (u.isAdmin ? ' checked' : '') + '><span></span></label></div>' +
-          '<div class="switch-row"><div><div class="title">超级管理员</div><div class="desc">可修改配置、封禁用户、删除聊天与发布版本。自动包含管理员权限。</div></div><label class="switch"><input id="ue-super" name="isSuperAdmin" type="checkbox"' + (u.isSuperAdmin ? ' checked' : '') + '><span></span></label></div>' +
+          '<div class="switch-row"><div><div class="title">超级管理员</div><div class="desc">可修改配置、封禁用户与删除聊天。自动包含管理员权限。</div></div><label class="switch"><input id="ue-super" name="isSuperAdmin" type="checkbox"' + (u.isSuperAdmin ? ' checked' : '') + '><span></span></label></div>' +
           '<div class="switch-row"><div><div class="title">封禁账号</div><div class="desc">' + (self ? '不能封禁当前登录账号。' : '封禁后该用户无法登录客户端，现有令牌立即失效。') + '</div></div><label class="switch"><input id="ue-ban" name="isBanned" type="checkbox"' + (u.isBanned ? ' checked' : '') + (self ? ' disabled' : '') + '><span></span></label></div>' +
           '<div class="field" style="margin-top:14px"><label for="ue-pass">重置密码</label><input class="input" id="ue-pass" name="password" type="password" placeholder="留空则不修改（至少 6 位）" autocomplete="new-password"><div class="hint">仅在需要帮用户重置密码时填写。</div></div>' +
         '</div>' +
@@ -868,90 +863,6 @@
     );
   }
 
-  /* ---------- Versions ---------- */
-  function renderVersions() {
-    const isSuper = !!S.user.isSuperAdmin;
-    const maxCode = S.versions.reduce(function (m, v) { return Math.max(m, Number(v.versionCode) || 0); }, 0);
-    const suggestedCode = maxCode ? maxCode + 1 : 7428;
-    const up = S.upload;
-    const dzInner = up.file
-      ? '<div style="font-weight:600;font-size:12.5px;word-break:break-all">' + esc(up.file.name) + '</div><div class="dz-sub">' + fmtBytes(up.file.size) + ' · 点击可重新选择</div>'
-      : icon('upload', 22) + '<div class="dz-title">点击选择 APK 文件</div><div class="dz-sub">或拖拽到此处 · 最大 2GB</div>';
-    const list = S.versions.map(function (v, idx) {
-      const latest = idx === 0;
-      return '<div class="version-item">' +
-        '<div class="v-head">' +
-          '<span class="v-code">v' + esc(v.versionName) + '</span>' +
-          '<span class="pill slate">build ' + v.versionCode + '</span>' +
-          (v.published ? '<span class="pill green"><span class="dot-live"></span>已发布</span>' : '<span class="pill amber">草稿</span>') +
-          (v.mandatory ? '<span class="pill clay">强制更新</span>' : '') +
-          (latest && v.published ? '<span class="pill gray">最新版</span>' : '') +
-          '<span class="muted" style="margin-left:auto;font-size:11.5px">' + esc(timeAgo(v.createdAt)) + '</span>' +
-        '</div>' +
-        '<div class="v-meta">' +
-          '<span>APK ' + fmtBytes(v.size) + '</span>' +
-          '<span>SHA-256 ' + esc(String(v.sha256 || '').slice(0, 16)) + '…</span>' +
-          (v.createdByName ? '<span>发布者 @' + esc(v.createdByName) + '</span>' : '') +
-          '<span>' + esc(fmtDate(v.createdAt)) + '</span>' +
-        '</div>' +
-        (v.changelog ? '<div class="v-log">' + esc(v.changelog) + '</div>' : '') +
-        '<div class="v-actions">' +
-          (v.published && v.url ? '<a class="btn xs" href="' + escAttr(v.url) + '" target="_blank" rel="noopener">' + icon('download', 12) + '下载 APK</a>' : '') +
-          (isSuper ? '<button class="btn xs" data-act="version-toggle" data-id="' + v.id + '" data-published="' + (v.published ? '1' : '0') + '">' + (v.published ? '撤回发布' : '发布') + '</button>' : '') +
-          (isSuper ? '<button class="btn xs soft-danger" data-act="version-delete" data-id="' + v.id + '">' + icon('trash', 12) + '删除</button>' : '') +
-        '</div>' +
-      '</div>';
-    }).join('') || '<div class="empty"><div class="glyph">版</div><div class="t">还没有发布版本</div><div class="s">在左侧上传 APK 并填写版本信息</div></div>';
-
-    return '' +
-      '<div class="grid side-main">' +
-        '<div class="card card-pad">' +
-          '<div class="between" style="margin-bottom:14px"><h3 style="font-size:16px">发布新版本</h3>' + (isSuper ? '' : '<span class="pill amber">仅超级管理员</span>') + '</div>' +
-          '<form data-form="version-create">' +
-            '<div class="field"><label>APK 安装包</label><label class="dropzone" id="dropzone"><input type="file" id="apk-file" accept=".apk,application/vnd.android.package-archive" data-upload="apk"><div id="dz-content">' + dzInner + '</div></label></div>' +
-            '<div class="progress" id="up-progress"><i></i></div>' +
-            '<div class="grid cols-2" style="gap:0 12px">' +
-              '<div class="field"><label for="v-code">版本号 versionCode</label><input class="input" id="v-code" name="versionCode" type="number" min="1" value="' + suggestedCode + '" required' + (isSuper ? '' : ' disabled') + '></div>' +
-              '<div class="field"><label for="v-name">版本名 versionName</label><input class="input" id="v-name" name="versionName" placeholder="例如 13.4.6-v28" maxlength="64" required' + (isSuper ? '' : ' disabled') + '></div>' +
-            '</div>' +
-            '<div class="field"><label for="v-log">更新说明</label><textarea class="textarea" id="v-log" name="changelog" placeholder="本次更新内容，将显示在客户端更新弹窗中" maxlength="6000"' + (isSuper ? '' : ' disabled') + '></textarea></div>' +
-            '<div class="switch-row"><div><div class="title">强制更新</div><div class="desc">客户端低于此版本时必须更新后才能继续使用。</div></div><label class="switch"><input id="v-mand" name="mandatory" type="checkbox"' + (isSuper ? '' : ' disabled') + '><span></span></label></div>' +
-            '<div class="switch-row" style="margin-bottom:12px"><div><div class="title">立即发布</div><div class="desc">关闭则保存为草稿，客户端检测不到该版本。</div></div><label class="switch"><input id="v-pub" name="published" type="checkbox" checked' + (isSuper ? '' : ' disabled') + '><span></span></label></div>' +
-            '<button class="btn primary fill" type="submit" id="version-submit"' + (isSuper ? '' : ' disabled') + '>' + icon('rocket', 15) + '上传并发布</button>' +
-            '<div class="steps-hint">发布后客户端会在启动或手动检查更新时通过 <code>/api/v1/app/update?versionCode=…</code> 检测到此版本；下载地址由服务端记录 SHA-256 校验值。</div>' +
-          '</form>' +
-        '</div>' +
-        '<div class="card">' +
-          '<div class="card-head"><h3>版本记录</h3><span class="aside">共 ' + S.versions.length + ' 个版本</span></div>' +
-          list +
-        '</div>' +
-      '</div>';
-  }
-
-  function uploadApk(file, onProgress) {
-    return new Promise(function (resolve, reject) {
-      const xhr = new XMLHttpRequest();
-      xhr.open('POST', '/api/v1/media');
-      xhr.setRequestHeader('Authorization', 'Bearer ' + S.token);
-      xhr.setRequestHeader('x-file-name', encodeURIComponent(file.name));
-      xhr.setRequestHeader('Content-Type', 'application/vnd.android.package-archive');
-      xhr.upload.onprogress = function (e) { if (e.lengthComputable) onProgress(e.loaded / e.total); };
-      xhr.onload = function () {
-        if (xhr.status === 401) { clearSession(); renderLogin('登录已过期'); reject(new Error('登录已失效')); return; }
-        if (xhr.status >= 200 && xhr.status < 300) {
-          try { resolve(JSON.parse(xhr.responseText)); }
-          catch (e) { reject(new Error('上传响应解析失败')); }
-        } else {
-          let msg = '上传失败（' + xhr.status + '）';
-          try { const j = JSON.parse(xhr.responseText); if (j && j.error && j.error.message) msg = j.error.message; } catch (e) { /* ignore */ }
-          reject(new Error(msg));
-        }
-      };
-      xhr.onerror = function () { reject(new Error('上传失败：网络错误')); };
-      xhr.send(file);
-    });
-  }
-
   /* ---------- Logs ---------- */
   function renderLogs() {
     const limit = 60;
@@ -1026,7 +937,6 @@
             '<dl class="kv-grid">' +
               '<dt>管理后台</dt><dd>' + esc(location.origin + '/admin') + '</dd>' +
               '<dt>接口基址</dt><dd>' + esc(location.origin + '/api/v1') + '</dd>' +
-              '<dt>自动更新接口</dt><dd>/api/v1/app/update</dd>' +
               '<dt>实时连接</dt><dd>' + esc((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/api/v1/ws') + '</dd>' +
             '</dl>' +
           '</div>' +
@@ -1034,7 +944,6 @@
             '<div class="card-head"><h3>快捷入口</h3></div>' +
             '<div class="list-plain">' +
               '<a class="list-row" href="#users" style="color:inherit"><span class="pill green">用户</span><div class="grow"><div class="title">成员与权限</div></div></a>' +
-              '<a class="list-row" href="#versions" style="color:inherit"><span class="pill clay">版本</span><div class="grow"><div class="title">发布自动更新</div></div></a>' +
               '<a class="list-row" href="#logs" style="color:inherit"><span class="pill slate">日志</span><div class="grow"><div class="title">查看操作审计</div></div></a>' +
             '</div>' +
           '</div>' +
@@ -1132,7 +1041,6 @@
         case 'chats': if (S.chatId) await fetchChatDetail(); else await fetchChats(); break;
         case 'media': await fetchMedia(); break;
         case 'logs': await fetchLogs(); break;
-        case 'versions': { const r = await api('/admin/versions'); S.versions = r.versions || []; break; }
         case 'settings': S.settings = await api('/admin/audit/config'); break;
         default: S.view = 'overview'; S.overview = await api('/admin/overview'); S.serverTls = !!(S.overview.server && S.overview.server.tls);
       }
@@ -1159,7 +1067,7 @@
     const raw = (location.hash || '#overview').replace(/^#\/?/, '');
     const parts = raw.split('/');
     const view = parts[0] || 'overview';
-    const valid = ['overview', 'users', 'chats', 'media', 'logs', 'versions', 'settings'];
+    const valid = ['overview', 'users', 'chats', 'media', 'logs', 'settings'];
     S.view = valid.indexOf(view) >= 0 ? view : 'overview';
     S.chatId = (S.view === 'chats' && parts[1]) ? Number(parts[1]) : null;
     if (S.view === 'chats' && S.chatId) { S.chatMsgQ = ''; S.chatMessages = []; S.chatHasMore = false; S.chatDetail = null; }
@@ -1296,23 +1204,6 @@
       return;
     }
 
-    if (act === 'version-toggle') {
-      const id = Number(el.dataset.id);
-      const wasPublished = el.dataset.published === '1';
-      await api('/admin/versions/' + id, { method: 'PATCH', body: { published: !wasPublished } });
-      toast(wasPublished ? '已撤回发布' : '版本已发布');
-      await loadView();
-      return;
-    }
-    if (act === 'version-delete') {
-      const id = Number(el.dataset.id);
-      askConfirm('删除此版本记录？', '删除后客户端将无法通过自动更新检测到此版本，已上传的 APK 文件仍保留在媒体库中。', '删除版本', async function () {
-        await api('/admin/versions/' + id, { method: 'DELETE' });
-        toast('版本已删除');
-        await loadView();
-      });
-      return;
-    }
     if (act === 'settings-save') {
       const body = {};
       ['adminViewDeleted', 'adminViewDm', 'adminViewGroupChats', 'deleteKeepOriginal', 'editHistoryPublic'].forEach(function (k) {
@@ -1430,70 +1321,12 @@
         await loadView();
         return;
       }
-      if (type === 'version-create') {
-        if (!S.user.isSuperAdmin) throw new Error('仅超级管理员可发布版本');
-        const fileInput = form.querySelector('#apk-file');
-        const file = S.upload.file || (fileInput && fileInput.files && fileInput.files[0]);
-        if (!file) throw new Error('请先选择 APK 文件');
-        if (!/\.apk$/i.test(file.name)) throw new Error('请选择 .apk 文件');
-        const versionCode = Number(fd.get('versionCode'));
-        const versionName = String(fd.get('versionName') || '').trim();
-        if (!versionCode || versionCode < 1) throw new Error('版本号必须为正整数');
-        if (!versionName) throw new Error('请填写版本名');
-        const submitBtn = form.querySelector('#version-submit');
-        const progress = document.getElementById('up-progress');
-        const bar = progress ? progress.querySelector('i') : null;
-        if (progress) progress.classList.add('show');
-        if (submitBtn) { submitBtn.disabled = true; submitBtn.textContent = '正在上传 APK…'; }
-        const media = await uploadApk(file, function (p) {
-          const pct = Math.round(p * 100);
-          if (bar) bar.style.width = pct + '%';
-          if (submitBtn) submitBtn.textContent = '正在上传 APK… ' + pct + '%';
-        });
-        if (submitBtn) submitBtn.textContent = '正在创建版本…';
-        const payload = {
-          versionCode: versionCode,
-          versionName: versionName,
-          changelog: String(fd.get('changelog') || ''),
-          mandatory: !!form.querySelector('#v-mand').checked,
-          mediaId: media.id,
-          published: !!form.querySelector('#v-pub').checked
-        };
-        await api('/admin/versions', { method: 'POST', body: payload });
-        S.upload.file = null;
-        toast('版本已创建' + (payload.published ? '并发布' : '（草稿）'));
-        await loadView();
-        return;
-      }
     } catch (err) {
       if (err && err.status === 401) return;
       toast((err && err.message) || String(err), 'error');
       if (type === 'login') {
         const btn = form.querySelector('button[type="submit"]');
         if (btn) { btn.disabled = false; btn.textContent = '登录'; }
-      }
-      if (type === 'version-create') {
-        const btn = form.querySelector('#version-submit');
-        if (btn) { btn.disabled = false; btn.innerHTML = icon('rocket', 15) + '上传并发布'; }
-        const progress = document.getElementById('up-progress');
-        if (progress) progress.classList.remove('show');
-      }
-    }
-  });
-
-  document.addEventListener('change', function (e) {
-    const el = e.target;
-    if (el.matches('input[data-upload="apk"]')) {
-      const f = el.files && el.files[0];
-      if (f) {
-        S.upload.file = f;
-        const dz = document.getElementById('dz-content');
-        if (dz) dz.innerHTML = '<div style="font-weight:600;font-size:12.5px;word-break:break-all">' + esc(f.name) + '</div><div class="dz-sub">' + fmtBytes(f.size) + ' · 点击可重新选择</div>';
-        const nameEl = document.getElementById('v-name');
-        if (nameEl && !nameEl.value) {
-          const m = f.name.match(/(\d+\.\d+\.\d+(?:[-_][A-Za-z0-9.]+)?)/);
-          if (m) nameEl.value = m[1];
-        }
       }
     }
   });

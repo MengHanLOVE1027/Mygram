@@ -4175,9 +4175,9 @@ public class NotificationsController extends BaseController implements Notificat
                 // todo: deal with vendor messed up crash here later
                 notificationChannel.setSound(null, builder.build());
             }
-            notificationChannel.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
-            notificationChannel.setShowBadge(true);
-            FileLog.d("MygramNotify create channel " + channelId + " importance=" + importance + " sound=" + sound + " vibrationLen=" + vibrationPattern.length);
+            if (BuildVars.LOGS_ENABLED) {
+                FileLog.d("create new channel " + channelId);
+            }
             lastNotificationChannelCreateTime = SystemClock.elapsedRealtime();
             systemNotificationManager.createNotificationChannel(notificationChannel);
             preferences.edit().putString(key, channelId).putString(key + "_s", newSettingsHash).commit();
@@ -4187,7 +4187,6 @@ public class NotificationsController extends BaseController implements Notificat
 
     private void showOrUpdateNotification(boolean notifyAboutLast) {
         if (!getUserConfig().isClientActivated() || pushMessages.isEmpty() && storyPushMessages.isEmpty() || PasscodeHelper.isAccountHidden(currentAccount) || !SharedConfig.showNotificationsForAllAccounts && currentAccount != UserConfig.selectedAccount) {
-            FileLog.d("MygramNotify skip: activated=" + getUserConfig().isClientActivated() + " push=" + pushMessages.size() + " stories=" + storyPushMessages.size() + " hidden=" + PasscodeHelper.isAccountHidden(currentAccount) + " account=" + currentAccount + " selected=" + UserConfig.selectedAccount);
             dismissNotification();
             return;
         }
@@ -4439,12 +4438,10 @@ public class NotificationsController extends BaseController implements Notificat
             }
 
             if (!notifyAboutLast || !value || MediaController.getInstance().isRecordingAudio() || silent == 1) {
-                FileLog.d("MygramNotify notifyDisabled: notifyAboutLast=" + notifyAboutLast + " value=" + value + " recording=" + MediaController.getInstance().isRecordingAudio() + " silent=" + silent);
                 notifyDisabled = true;
             }
 
             if (NekoConfig.silenceNonContacts && chat == null && getContactsController().contactsDict.get(userId) == null) {
-                FileLog.d("MygramNotify notifyDisabled: silenceNonContacts");
                 notifyDisabled = true;
             }
 
@@ -4480,7 +4477,6 @@ public class NotificationsController extends BaseController implements Notificat
             }
 
             if (!notifyDisabled && !preferences.getBoolean("sound_enabled_" + getSharedPrefKey(dialog_id, topicId), true)) {
-                FileLog.d("MygramNotify notifyDisabled: sound_enabled pref false dialog=" + dialog_id);
                 notifyDisabled = true;
             }
 
@@ -4852,7 +4848,6 @@ public class NotificationsController extends BaseController implements Notificat
                     mBuilder.addAction(R.drawable.ic_ab_reply, LocaleController.getString(R.string.Reply), PendingIntent.getBroadcast(ApplicationLoader.applicationContext, 2, replyIntent, PendingIntent.FLAG_MUTABLE | PendingIntent.FLAG_UPDATE_CURRENT));
                 }
             }
-            FileLog.d("MygramNotify dispatch dialog=" + dialog_id + " chatType=" + chatType + " value=" + value + " notifyDisabled=" + notifyDisabled + " importance=" + importance + " configImportance=" + configImportance + " isInApp=" + isInApp + " mainPaused=" + ApplicationLoader.mainInterfacePaused + " screenOn=" + ApplicationLoader.isScreenOn + " sound=" + sound + " vibrate=" + vibrate + " mapPaused=" + ApplicationLoader.mainInterfacePaused);
             showExtraNotifications(mBuilder, detailText, dialog_id, topicId, chatName, vibrationPattern, ledColor, sound, configImportance, isDefault, isInApp, notifyDisabled, chatType);
             scheduleNotificationRepeat();
         } catch (Exception e) {
@@ -4921,18 +4916,11 @@ public class NotificationsController extends BaseController implements Notificat
     @SuppressLint("InlinedApi")
     private void showExtraNotifications(NotificationCompat.Builder notificationBuilder, String summary, long lastDialogId, long lastTopicId, String chatName, long[] vibrationPattern, int ledColor, Uri sound, int importance, boolean isDefault, boolean isInApp, boolean isSilent, int chatType) {
         FileLog.d("showExtraNotifications pushMessages.size()=" + pushMessages.size());
-        String mygramChannelId = null;
         if (Build.VERSION.SDK_INT >= 26) {
-            mygramChannelId = validateChannelId(lastDialogId, lastTopicId, chatName, vibrationPattern, ledColor, sound, importance, isDefault, isInApp, isSilent, chatType);
-            notificationBuilder.setChannelId(mygramChannelId);
+            notificationBuilder.setChannelId(validateChannelId(lastDialogId, lastTopicId, chatName, vibrationPattern, ledColor, sound, importance, isDefault, isInApp, isSilent, chatType));
         }
         notificationBuilder.setOnlyAlertOnce(isSilent);
         Notification mainNotification = notificationBuilder.build();
-        if (mygramChannelId != null) {
-            NotificationChannel mygramChannel = systemNotificationManager.getNotificationChannel(mygramChannelId);
-            boolean mygramPerm = Build.VERSION.SDK_INT < 33 || ApplicationLoader.applicationContext.checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) == android.content.pm.PackageManager.PERMISSION_GRANTED;
-            FileLog.d("MygramNotify channel=" + mygramChannelId + " exists=" + (mygramChannel != null) + " channelImportance=" + (mygramChannel != null ? mygramChannel.getImportance() : -1) + " notificationsEnabled=" + notificationManager.areNotificationsEnabled() + " permission=" + mygramPerm + " silent=" + isSilent);
-        }
         if (Build.VERSION.SDK_INT <= 19) {
             notificationManager.notify(notificationId, mainNotification);
             if (BuildVars.LOGS_ENABLED) {

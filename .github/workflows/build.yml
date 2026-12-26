@@ -143,6 +143,11 @@ jobs:
             echo "APP_VERSION_NAME is missing from gradle.properties"
             exit 1
           fi
+          BASE_CODE="$(sed -n 's/^APP_VERSION_CODE=//p' gradle.properties | tr -d '\r')"
+          if [ -z "${BASE_CODE}" ]; then
+            echo "APP_VERSION_CODE is missing from gradle.properties"
+            exit 1
+          fi
           CHANNEL="${{ inputs.channel }}"
           PREFIX="v${BASE_VERSION}-${CHANNEL}."
           git fetch origin '+refs/heads/*:refs/remotes/origin/*' --tags --force
@@ -151,16 +156,20 @@ jobs:
             | sort -n | tail -n1 || true)"
           N=$(( ${MAX_N:-0} + 1 ))
           TAG="v${BASE_VERSION}-${CHANNEL}.${N}"
+          TAG_COUNT="$(git ls-remote --tags --refs origin 'refs/tags/v*' | wc -l | tr -d ' ')"
+          BUILD_SEQ=$(( TAG_COUNT + 1 ))
+          VERSION_CODE_BASE=$(( BASE_CODE * 1000 + BUILD_SEQ ))
           echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
           echo "base_version=${BASE_VERSION}" >> "${GITHUB_OUTPUT}"
-          echo "Resolved build version: ${TAG}"
+          echo "version_code_base=${VERSION_CODE_BASE}" >> "${GITHUB_OUTPUT}"
+          echo "Resolved build version: ${TAG} (versionCode base ${VERSION_CODE_BASE})"
 
       - name: Build APK
         id: build
         shell: bash
         run: |
           set -euo pipefail
-          VERSION_CODE="$(sed -n 's/^APP_VERSION_CODE=//p' gradle.properties | tr -d '\r')"
+          VERSION_CODE_BASE="${{ steps.version.outputs.version_code_base }}"
           VERSION_NAME="${{ steps.version.outputs.tag }}"
           VARIANT="${{ inputs.variant }}"
           BUILD_NATIVE="${{ inputs.build_native }}"
@@ -173,10 +182,10 @@ jobs:
           fi
 
           if [ "${VARIANT}" = "release" ]; then
-            ./gradlew :TMessagesProj_App:assembleRelease ${NATIVE_ARG} -PAPP_VERSION_NAME="${VERSION_NAME}" -PTG_APP_VERSION_NAME="${VERSION_NAME}" --stacktrace
+            ./gradlew :TMessagesProj_App:assembleRelease ${NATIVE_ARG} -PAPP_VERSION_NAME="${VERSION_NAME}" -PTG_APP_VERSION_NAME="${VERSION_NAME}" -PAPP_VERSION_CODE="${VERSION_CODE_BASE}" -PTG_APP_VERSION_CODE="${VERSION_CODE_BASE}" --stacktrace
             SRC="$(find TMessagesProj_App/build/outputs/apk/release -maxdepth 1 -name '*-arm64-v8a.apk' -print -quit)"
           else
-            ./gradlew :TMessagesProj_App:assembleDebug ${NATIVE_ARG} -PAPP_VERSION_NAME="${VERSION_NAME}" -PTG_APP_VERSION_NAME="${VERSION_NAME}" --stacktrace
+            ./gradlew :TMessagesProj_App:assembleDebug ${NATIVE_ARG} -PAPP_VERSION_NAME="${VERSION_NAME}" -PTG_APP_VERSION_NAME="${VERSION_NAME}" -PAPP_VERSION_CODE="${VERSION_CODE_BASE}" -PTG_APP_VERSION_CODE="${VERSION_CODE_BASE}" --stacktrace
             SRC="$(find TMessagesProj_App/build/outputs/apk/debug -maxdepth 1 -name '*-arm64-v8a.apk' -print -quit)"
           fi
 
@@ -187,11 +196,18 @@ jobs:
           fi
 
           APK_RAW="$(realpath "${SRC}")"
+          AAPT2="${ANDROID_HOME}/build-tools/37.0.0/aapt2"
+          VERSION_CODE="$("${AAPT2}" dump badging "${APK_RAW}" | sed -n "s/^package: name='[^']*' versionCode='\\([0-9][0-9]*\\)'.*/\\1/p" | head -n1)"
+          if [ -z "${VERSION_CODE}" ]; then
+            echo "Failed to read actual versionCode from built APK"
+            exit 1
+          fi
           {
             echo "apk_raw=${APK_RAW}"
             echo "version_code=${VERSION_CODE}"
             echo "version_name=${VERSION_NAME}"
           } >> "${GITHUB_OUTPUT}"
+          echo "Built APK versionName=${VERSION_NAME} versionCode=${VERSION_CODE}"
           ls -lh "${APK_RAW}"
 
       - name: Allocate tag and prepare release files
@@ -289,6 +305,34 @@ jobs:
             --pr-number "${PR_NUMBER:-}" \
             --output "${NOTES}"
 
+      - name: Generate GitHub update metadata
+        shell: bash
+        env:
+          UPDATE_APK_PATH: ${{ steps.package.outputs.apk_path }}
+          UPDATE_APK_NAME: ${{ steps.package.outputs.apk_name }}
+          UPDATE_VERSION_CODE: ${{ steps.package.outputs.version_code }}
+          UPDATE_VERSION_NAME: ${{ steps.package.outputs.version_name }}
+          UPDATE_SHA_PATH: ${{ steps.package.outputs.sha_path }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, pathlib
+          notes_path = pathlib.Path(os.environ["RUNNER_TEMP"]) / "release-notes.md"
+          notes = notes_path.read_text(encoding="utf-8") if notes_path.exists() else ""
+          sha_line = pathlib.Path(os.environ["UPDATE_SHA_PATH"]).read_text(encoding="utf-8").strip().split()
+          update = {
+              "versionCode": int(os.environ["UPDATE_VERSION_CODE"]),
+              "versionName": os.environ["UPDATE_VERSION_NAME"],
+              "changelog": notes,
+              "apk": os.environ["UPDATE_APK_NAME"],
+              "sha256": sha_line[0] if sha_line else "",
+              "size": os.path.getsize(os.environ["UPDATE_APK_PATH"]),
+          }
+          out = pathlib.Path(os.environ["RUNNER_TEMP"]) / "dist" / "update.json"
+          out.write_text(json.dumps(update, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+          print(f"Wrote {out} versionCode={update['versionCode']} versionName={update['versionName']}")
+          PY
+
       - name: Upload APK artifact
         uses: actions/upload-artifact@v7
         with:
@@ -308,7 +352,8 @@ jobs:
           APK="${{ steps.package.outputs.apk_path }}"
           SHA="${{ steps.package.outputs.sha_path }}"
           NOTES="${RUNNER_TEMP}/release-notes.md"
-          if ! gh release create "${TAG}" "${APK}" "${SHA}" \
+          UPDATE_JSON="${RUNNER_TEMP}/dist/update.json"
+          if ! gh release create "${TAG}" "${APK}" "${SHA}" "${UPDATE_JSON}" \
               --verify-tag \
               --title "Mygram ${TAG}" \
               --notes-file "${NOTES}" \
@@ -329,7 +374,8 @@ jobs:
           APK="${{ steps.package.outputs.apk_path }}"
           SHA="${{ steps.package.outputs.sha_path }}"
           NOTES="${RUNNER_TEMP}/release-notes.md"
-          if ! gh release create "${TAG}" "${APK}" "${SHA}" \
+          UPDATE_JSON="${RUNNER_TEMP}/dist/update.json"
+          if ! gh release create "${TAG}" "${APK}" "${SHA}" "${UPDATE_JSON}" \
               --verify-tag \
               --title "Mygram ${TAG}" \
               --notes-file "${NOTES}"; then

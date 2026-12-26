@@ -2582,8 +2582,6 @@
     <string name="MygramAdminLoadFailed">加载失败，点击重试</string>
     <string name="MygramAdminSaved">已保存</string>
     <string name="MygramAdminSaveFailed">保存失败：%1$s</string>
-    <string name="MygramNotificationDiagnostics">通知诊断与修复</string>
-    <string name="MygramNotificationDiagnosticsInfo">检查通知权限、消息渠道、横幅/锁屏、电池和厂商后台设置</string>
     <string name="MygramCheckUpdate">检查更新</string>
     <string name="MygramCheckUpdateInfo">从当前 Mygram 服务器检测新版本，下载并安装 APK</string>
     <string name="MygramLiveLogs">悬浮窗实时日志</string>

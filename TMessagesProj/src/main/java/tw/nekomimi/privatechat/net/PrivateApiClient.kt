@@ -572,6 +572,24 @@ class PrivateApiClient @JvmOverloads constructor(
                 }
             }
             if (!hasLocal) {
+                var autoBackup: String? = null
+                try {
+                    autoBackup = cloudGet(MygramE2ee.AUTO_BACKUP_CLOUD_KEY)
+                } catch (e: Exception) {
+                    FileLog.e("MygramE2ee auto backup fetch failed: " + e.message)
+                }
+                if (!autoBackup.isNullOrBlank()) {
+                    try {
+                        if (MygramE2ee.restoreIdentityFromAutoBackup(uid, autoBackup)) {
+                            hasLocal = true
+                            FileLog.d("MygramE2ee: restored automatic identity backup for uid=" + uid)
+                        }
+                    } catch (e: Exception) {
+                        FileLog.e("MygramE2ee auto backup restore failed: " + e.message)
+                    }
+                }
+            }
+            if (!hasLocal) {
                 val id = MygramE2ee.identityForUid(uid)
                 if (id == null) {
                     FileLog.e("MygramE2ee: failed to create device identity for uid=" + uid)
@@ -605,6 +623,27 @@ class PrivateApiClient @JvmOverloads constructor(
         }
         val backup = MygramE2ee.buildIdentityBackup(uid, password)
         cloudSet(MygramE2ee.BACKUP_CLOUD_KEY, backup)
+        try {
+            cloudSet(MygramE2ee.AUTO_BACKUP_CLOUD_KEY, MygramE2ee.buildAutoIdentityBackup(uid))
+            MygramE2ee.markAutoBackupSynced(uid)
+        } catch (e: Exception) {
+            FileLog.e("MygramE2ee auto backup upload failed: " + e.message)
+        }
+        MygramE2ee.markBackupSynced(uid)
+    }
+
+    /** Stores the default automatic identity backup; requires no password prompt. */
+    fun uploadAutoE2eeBackup(uid: Long) {
+        val pub = MygramE2ee.publicKeyForUid(uid)
+        if (pub.isNotEmpty()) {
+            try {
+                uploadKey(pub)
+            } catch (e: Exception) {
+                FileLog.e("MygramE2ee key upload failed: " + e.message)
+            }
+        }
+        cloudSet(MygramE2ee.AUTO_BACKUP_CLOUD_KEY, MygramE2ee.buildAutoIdentityBackup(uid))
+        MygramE2ee.markAutoBackupSynced(uid)
         MygramE2ee.markBackupSynced(uid)
     }
 

@@ -2663,8 +2663,6 @@
     <string name="MygramAdminLoadFailed">Failed to load. Tap to retry.</string>
     <string name="MygramAdminSaved">Saved</string>
     <string name="MygramAdminSaveFailed">Failed to save: %1$s</string>
-    <string name="MygramNotificationDiagnostics">Notification diagnostics</string>
-    <string name="MygramNotificationDiagnosticsInfo">Check permission, message channel, banner/lock screen, battery and OEM background settings</string>
     <string name="MygramCheckUpdate">Check for updates</string>
     <string name="MygramCheckUpdateInfo">Check the current Mygram server for a new version and install it</string>
     <string name="MygramLiveLogs">Floating Live Logs</string>

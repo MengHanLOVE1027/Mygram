@@ -5,7 +5,6 @@ mod error;
 mod handlers;
 mod log;
 mod repo;
-mod versions;
 mod ws;
 
 use std::net::SocketAddr;
@@ -203,8 +202,6 @@ async fn main() {
         .route("/messages/{id}/pin", put(handlers::set_pin))
         .route("/media", post(handlers::upload_media).layer(axum::extract::DefaultBodyLimit::max(2048 * 1024 * 1024)))
         .route("/media/{id}", get(handlers::download_media))
-        .route("/app/update", get(versions::app_update))
-        .route("/app/download/{id}", get(versions::app_download))
         .route("/admin/audit/config", get(admin::get_audit_config).put(admin::update_audit_config))
         .route("/admin/audit/chats", get(admin::audit_chats))
         .route("/admin/audit/chats/{id}/messages", get(admin::audit_chat_messages))
@@ -228,11 +225,6 @@ async fn main() {
         .route("/admin/messages/{id}/restore", post(admin::admin_restore_message))
         .route("/admin/media", get(admin::admin_media_list))
         .route("/admin/media/{id}", delete(admin::admin_delete_media))
-        .route("/admin/versions", get(versions::admin_list_versions).post(versions::admin_create_version))
-        .route(
-            "/admin/versions/{id}",
-            patch(versions::admin_patch_version).delete(versions::admin_delete_version),
-        )
         .route("/ws", get(ws::ws_handler))
         .with_state(state.clone());
 

@@ -976,7 +976,6 @@ pub async fn admin_overview(
         rows.filter_map(|x| x.ok()).collect()
     };
 
-    let published_versions = count("SELECT COUNT(*) FROM app_versions WHERE published != 0")?;
     let active_tokens_online: i64 = conn.query_row(
         "SELECT COUNT(*) FROM users WHERE last_seen_at IS NOT NULL AND last_seen_at > ?1",
         params![now_ms() - 5 * 60 * 1000],
@@ -1000,7 +999,6 @@ pub async fn admin_overview(
         "deletedMessages": deleted,
         "media": media,
         "mediaBytes": media_bytes,
-        "publishedVersions": published_versions,
         "onlineNow": active_tokens_online,
         "kindCounts": kind_counts,
         "dailyMessages": daily,

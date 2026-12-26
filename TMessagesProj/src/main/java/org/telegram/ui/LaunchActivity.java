@@ -7316,7 +7316,8 @@ public class LaunchActivity extends BasePermissionsActivity implements INavigati
             MessagesController.getInstance(currentAccount).checkPromoInfo(true);
         }
         if (passcodeDialog == null || passcodeDialog.passcodeView.getVisibility() != View.VISIBLE) {
-            tw.nekomimi.privatechat.MygramE2eeBackup.maybePrompt(this);
+            tw.nekomimi.privatechat.MygramE2eeBackup.ensureAutoBackup(this);
+            tw.nekomimi.privatechat.MygramUpdater.autoCheck(this);
         }
         //if (refreshRateController != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
         //    refreshRateController.start();

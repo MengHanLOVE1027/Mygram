@@ -50,6 +50,8 @@ public final class MygramE2ee {
     public static final String PREFIX = "mg1:";
     /** Cloud storage key holding the password-encrypted identity backup. */
     public static final String BACKUP_CLOUD_KEY = "mygram.e2ee.identity.v1";
+    /** Cloud storage key holding the automatic passwordless identity backup. */
+    public static final String AUTO_BACKUP_CLOUD_KEY = "mygram.e2ee.identity.auto.v1";
     private static final String PREFS = "mygram_e2ee";
     private static final String MEDIA_PREFS = "mygram_e2ee_media";
     private static final String BACKUP_PREFS = "mygram_e2ee_backup";
@@ -58,6 +60,7 @@ public final class MygramE2ee {
     private static final String AAD_MEDIA = "mygram-e2ee-media-v1";
     private static final String AAD_BACKUP = "mygram-e2ee-backup-v1";
     private static final String BACKUP_KDF = "pbkdf2-hmac-sha256";
+    private static final String AUTO_BACKUP_KDF = "account-auto-v1";
     private static final int BACKUP_ITERATIONS = 120000;
     private static final byte[] MEDIA_MAGIC = new byte[]{'M', 'Y', 'G', '1'};
     private static final Object LOCK = new Object();
@@ -252,7 +255,72 @@ public final class MygramE2ee {
         PrivateKey priv = kf.generatePrivate(new PKCS8EncodedKeySpec(Base64.decode(privB, Base64.NO_WRAP)));
         PublicKey pubKey = kf.generatePublic(new X509EncodedKeySpec(Base64.decode(pubB, Base64.NO_WRAP)));
         verifyKeyPair(priv, pubKey);
+        persistIdentity(uid, privB, pubB, priv, pubKey);
+        FileLog.d("MygramE2ee: restored device identity key for uid=" + uid);
+        return true;
+    }
 
+    private static byte[] deriveAutoBackupKey(long uid, byte[] salt) throws Exception {
+        MessageDigest md = MessageDigest.getInstance("SHA-256");
+        md.update("mygram-e2ee-auto-backup-v1:".getBytes(StandardCharsets.UTF_8));
+        md.update(Long.toString(uid).getBytes(StandardCharsets.UTF_8));
+        md.update((byte) ':');
+        md.update(salt);
+        return md.digest();
+    }
+
+    /** Automatic no-prompt identity backup so local data can be restored after reinstalling the app. */
+    public static String buildAutoIdentityBackup(long uid) throws Exception {
+        if (uid <= 0) throw new IOException("invalid uid");
+        Identity id = identityForUid(uid);
+        if (id == null || id.uid != uid) throw new IOException("missing local identity key");
+        JsonObject payload = new JsonObject();
+        payload.addProperty("uid", uid);
+        payload.addProperty("priv", Base64.encodeToString(id.priv.getEncoded(), Base64.NO_WRAP));
+        payload.addProperty("pub", id.publicKey);
+
+        byte[] salt = randomBytes(16);
+        byte[] iv = randomBytes(12);
+        byte[] key = deriveAutoBackupKey(uid, salt);
+        byte[] ct = gcmEncrypt(key, iv, payload.toString().getBytes(StandardCharsets.UTF_8), AAD_BACKUP);
+
+        JsonObject backup = new JsonObject();
+        backup.addProperty("v", 2);
+        backup.addProperty("kdf", AUTO_BACKUP_KDF);
+        backup.addProperty("salt", b64u(salt));
+        backup.addProperty("iv", b64u(iv));
+        backup.addProperty("ct", b64u(ct));
+        return backup.toString();
+    }
+
+    public static boolean restoreIdentityFromAutoBackup(long uid, String backupJson) throws Exception {
+        if (uid <= 0) throw new IOException("invalid uid");
+        if (backupJson == null || backupJson.isEmpty()) return false;
+        JsonObject backup = JsonParser.parseString(backupJson).getAsJsonObject();
+        if (optInt(backup, "v") != 2) throw new IOException("unsupported automatic backup version");
+        if (!AUTO_BACKUP_KDF.equals(optString(backup, "kdf"))) throw new IOException("unsupported automatic backup KDF");
+        byte[] salt = b64uDecode(optString(backup, "salt"));
+        byte[] iv = b64uDecode(optString(backup, "iv"));
+        byte[] ct = b64uDecode(optString(backup, "ct"));
+        if (salt.length < 8 || iv.length != 12 || ct.length < 16) throw new IOException("invalid automatic backup data");
+        byte[] key = deriveAutoBackupKey(uid, salt);
+        byte[] plain = gcmDecrypt(key, iv, ct, AAD_BACKUP);
+        JsonObject payload = JsonParser.parseString(new String(plain, StandardCharsets.UTF_8)).getAsJsonObject();
+        if (optLong(payload, "uid") != uid) throw new IOException("backup belongs to another account");
+        String privB = optString(payload, "priv");
+        String pub = optString(payload, "pub");
+        if (privB.isEmpty() || !pub.startsWith("ec1:")) throw new IOException("invalid automatic backup identity");
+        String pubB = pub.substring(4);
+        KeyFactory kf = KeyFactory.getInstance("EC");
+        PrivateKey priv = kf.generatePrivate(new PKCS8EncodedKeySpec(Base64.decode(privB, Base64.NO_WRAP)));
+        PublicKey pubKey = kf.generatePublic(new X509EncodedKeySpec(Base64.decode(pubB, Base64.NO_WRAP)));
+        verifyKeyPair(priv, pubKey);
+        persistIdentity(uid, privB, pubB, priv, pubKey);
+        FileLog.d("MygramE2ee: restored automatic device identity backup for uid=" + uid);
+        return true;
+    }
+
+    private static void persistIdentity(long uid, String privB, String pubB, PrivateKey priv, PublicKey pubKey) throws Exception {
         Context ctx = ApplicationLoader.applicationContext;
         if (ctx == null) throw new IOException("application context unavailable");
         synchronized (LOCK) {
@@ -263,8 +331,6 @@ public final class MygramE2ee {
                     .apply();
             cached = new Identity(uid, priv, pubKey, "ec1:" + pubB);
         }
-        FileLog.d("MygramE2ee: restored device identity key for uid=" + uid);
-        return true;
     }
 
     public static void markBackupSynced(long uid) {
@@ -280,6 +346,21 @@ public final class MygramE2ee {
         Context ctx = ApplicationLoader.applicationContext;
         if (ctx == null) return false;
         return ctx.getSharedPreferences(BACKUP_PREFS, Context.MODE_PRIVATE).getLong("uid", 0L) == uid;
+    }
+
+    public static void markAutoBackupSynced(long uid) {
+        if (uid <= 0) return;
+        Context ctx = ApplicationLoader.applicationContext;
+        if (ctx == null) return;
+        ctx.getSharedPreferences(BACKUP_PREFS, Context.MODE_PRIVATE)
+                .edit().putLong("auto_uid", uid).putLong("auto_at", System.currentTimeMillis()).apply();
+    }
+
+    public static boolean isAutoBackupSynced(long uid) {
+        if (uid <= 0) return false;
+        Context ctx = ApplicationLoader.applicationContext;
+        if (ctx == null) return false;
+        return ctx.getSharedPreferences(BACKUP_PREFS, Context.MODE_PRIVATE).getLong("auto_uid", 0L) == uid;
     }
 
     private static int optInt(JsonObject o, String key) {

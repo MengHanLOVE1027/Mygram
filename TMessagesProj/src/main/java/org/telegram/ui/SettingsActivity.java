@@ -194,8 +194,6 @@ public class SettingsActivity extends BaseFragment implements NotificationCenter
     private View navigationBar;
     private View actionBarFadeView;
 
-    private int versionViewPressCount = 0;
-
     public SettingsActivity() {
         this(null);
     }
@@ -471,18 +469,7 @@ public class SettingsActivity extends BaseFragment implements NotificationCenter
         versionView.setPadding(dp(21), dp(10), dp(21), dp(10));
         versionView.setGravity(Gravity.CENTER);
         ThemeBind.selectorBackground(versionView, Theme.createSelectorDrawable(getThemedColor(Theme.key_listSelector), Theme.RIPPLE_MASK_ALL), null, ThemeBind.of(Theme.key_listSelector), getResourceProvider());
-        versionView.setOnClickListener(v -> {
-            versionViewPressCount++;
-            if (versionViewPressCount < 2 && !BuildVars.DEBUG_PRIVATE_VERSION) {
-                try {
-                    Toast.makeText(getParentActivity(), getString(R.string.DebugMenuLongPress), Toast.LENGTH_SHORT).show();
-                } catch (Exception e) {
-                    FileLog.e(e);
-                }
-                return;
-            }
-            presentFragment(new DebugSettingsActivity());
-        });
+        versionView.setOnClickListener(v -> presentFragment(new DebugSettingsActivity()));
 
         navigationBar = new View(context);
 //        fragmentView.addView(navigationBar, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, 0, Gravity.BOTTOM | Gravity.FILL_HORIZONTAL));
@@ -854,7 +841,6 @@ public class SettingsActivity extends BaseFragment implements NotificationCenter
         if (isMygramAdmin()) {
             items.add(SettingCell.Factory.of(29, 0xFF6B7280, 0xFF4B5563, R.drawable.menu_feature_code, getString(R.string.MygramAdminSettings), getString(R.string.MygramAdminSettingsInfo)));
         }
-        items.add(SettingCell.Factory.of(27, 0xFFF45255, 0xFFDF3955, R.drawable.notifications_settings, getString(R.string.MygramNotificationDiagnostics), getString(R.string.MygramNotificationDiagnosticsInfo)));
         items.add(SettingCell.Factory.of(28, 0xFF3BAA6E, 0xFF238A56, R.drawable.menu_feature_code, getString(R.string.MygramCheckUpdate), getString(R.string.MygramCheckUpdateInfo)));
         items.add(UItem.asShadow(null));
 
@@ -999,10 +985,7 @@ public class SettingsActivity extends BaseFragment implements NotificationCenter
                 break;
 
             case 26:
-                tw.nekomimi.privatechat.MygramServersUi.show(getParentActivity());
-                break;
-            case 27:
-                tw.nekomimi.privatechat.MygramNotificationUi.show(getParentActivity());
+                presentFragment(new tw.nekomimi.privatechat.MygramServersFragment());
                 break;
             case 28:
                 tw.nekomimi.privatechat.MygramUpdater.check(getParentActivity(), true);
