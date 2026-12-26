@@ -18,7 +18,7 @@ Mygram 是一个基于 **Nekogram（Telegram Android 分支）** 改造的自托
 - **Rust 后端**：独立实现的 `nekogram-private-server`，提供注册登录、私聊、群组、频道、媒体、WebSocket 实时事件、应用内更新和管理后台。
 - **自托管**：客户端可配置自己的 Mygram 服务器地址，通过 TLS 证书固定连接后端；内置应用内更新，支持 `release` 与 `beta` 两条发布通道。
 
-当前版本：**13.4.6-v33（versionCode 7433）**，包名 `tw.nekomimi.nekogram`（debug / beta 为 `tw.nekomimi.nekogram.beta`）。
+当前版本：**13.4.6（versionCode 7433）**，包名 `tw.nekomimi.nekogram`（debug / beta 为 `tw.nekomimi.nekogram.beta`）。
 
 ## 已实现功能
 
@@ -142,14 +142,23 @@ Mygram 是一个基于 **Nekogram（Telegram Android 分支）** 改造的自托
 
 ## 分支与自动发版
 
+发版流程：`dev` 开发 → 自动创建 PR → 仓库所有者审核后添加 `approved` 标签 → 自动合并到 `main` → 自动编译并发布正式版。
+
+标签基准版本取自 `gradle.properties` 的 `APP_VERSION_NAME`（当前为 `13.4.6`），同版本的不同构建通过递增编号区分：`N` 在每个基准版本下从 1 开始分别累计，例如 `v13.4.6-beta.1`、`v13.4.6-beta.2`、`v13.4.6-release.1`、`v13.4.6-release.2`。
+
 | 分支 / 事件 | 工作流 | 构建类型 | 产物与发布 |
 | --- | --- | --- | --- |
-| `main` push | `Release (main)` | `assembleRelease` | 自动创建 / 更新正式 Release，Tag 为 `v<APP_VERSION_NAME>`，资产为 `Mygram-<version>-<code>-arm64-v8a.apk` 与 `.sha256` |
-| `dev` push | `Beta Release (dev)` | `assembleDebug`（包名 `.beta`） | 自动创建 Beta Pre-release，Tag 为 `v<APP_VERSION_NAME>-beta.<run_number>`，资产为 `Mygram-<version>-<code>-beta.<run_number>-arm64-v8a.apk` 与 `.sha256` |
-| 手动触发 | 以上两个工作流 | 同上 | 在 Actions 页面 `Run workflow` 手动构建并发布 |
+| `dev` push | `Beta Release (dev)` | `assembleDebug`（包名 `.beta`） | 每次推送都构建并发布 Beta Pre-release，Tag 为 `v<基准版本>-beta.N`，资产为 `Mygram-<基准版本>-beta.N-arm64-v8a.apk` 与 `.sha256` |
+| `dev` push | `Dev → Main PR` | - | 自动创建或更新 `dev → main` PR，汇总 `main...dev` 提交、贡献者与已构建 Beta 列表 |
+| PR 添加 `approved` 标签（仓库所有者） | `Approve & Merge Dev PR` | - | 自动将 PR 合并到 `main`，并触发 Release 工作流 |
+| PR 合并到 `main` / 手动触发 | `Release (main)` | `assembleRelease` | 发布正式 Release，Tag 为 `v<基准版本>-release.N`，资产为 `Mygram-<基准版本>-release.N-arm64-v8a.apk` 与 `.sha256` |
+| 手动触发 | `Beta Release (dev)` / `Release (main)` | 同上 | 在 Actions 页面 `Run workflow` 手动构建并发布 |
 
 说明：
 
+- 每次推送到 `dev` 都会对应一个 `v<基准版本>-beta.N` 预发布版本；Beta 说明中的“累计更新”始终包含当前 Beta 周期（`main...dev`）的全部改动，因此 `beta.2` 的说明会包含 `beta.1` 的修改内容，`beta.3` 会包含 `beta.1 + beta.2`，后续依次累积。
+- Release 说明会记录本次编译的完整 commit SHA、短 SHA、提交列表与贡献者；清理旧发版后首次正式发布为 `v13.4.6-release.1`。
+- 已有的旧 Releases、Tags 与 Actions 运行记录已清理，版本编号从 `.1` 重新开始；应用版本名已从 `13.4.6-v33` 改为 `13.4.6`，安装包内显示版本同步为 `13.4.6`。
 - 默认模式只拉取构建必需的 `TMessagesProj_Modules/media` 与 `TMessagesProj_Modules/jlatexmath` 子模块（跳过其余 JNI 子模块，节省下载时间），且只安装 `build-tools` 与 `platforms`，无需 NDK/CMake；勾选 `build_native` 时才会拉取全部子模块并安装 NDK/CMake。
 - **默认使用 `ci/prebuilt-native/arm64-v8a/` 中的预编译原生库**（`libtmessages.49.so`、`libtwidget.so`），跳过耗时的 C++/NDK 全量编译，使普通 Java/Kotlin 改动的云端构建显著提速；修改原生代码后，可在 Actions 页面手动触发并勾选 `build_native`，或本地执行不带 `-PprebuiltNative=true` 的完整构建。
 - Sentry 符号/ProGuard/源码上传仅在存在 `sentry.properties` 或 `SENTRY_AUTH_TOKEN` 时启用，未配置时自动跳过，不会导致 Release 构建失败。
