@@ -3,12 +3,6 @@ name: Beta Release (dev)
 on:
   push:
     branches: [dev]
-    paths-ignore:
-      - '**.md'
-      - 'LICENSE'
-      - 'docs/**'
-      - '.gitignore'
-      - '.github/ISSUE_TEMPLATE/**'
   workflow_dispatch:
     inputs:
       build_native:
@@ -20,10 +14,6 @@ on:
 permissions:
   contents: write
 
-concurrency:
-  group: mygram-beta-${{ github.ref }}
-  cancel-in-progress: false
-
 jobs:
   beta:
     uses: ./.github/workflows/build.yml
@@ -31,5 +21,6 @@ jobs:
       variant: debug
       channel: beta
       artifact_name: mygram-beta
+      build_ref: dev
       build_native: ${{ inputs.build_native || false }}
     secrets: inherit

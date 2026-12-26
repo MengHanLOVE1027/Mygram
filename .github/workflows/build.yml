@@ -12,9 +12,18 @@ on:
         required: true
         type: string
       artifact_name:
-        description: Name of the uploaded GitHub Actions artifact
+        description: Prefix of the uploaded GitHub Actions artifact
         required: true
         type: string
+      build_ref:
+        description: Git ref to check out and build (dev or main)
+        required: true
+        type: string
+      pr_number:
+        description: Merged PR number (optional, for release notes)
+        required: false
+        type: string
+        default: ''
       build_native:
         description: Compile native C++ libraries from source instead of using prebuilt libraries
         required: false
@@ -38,7 +47,9 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
         with:
-          fetch-depth: 1
+          ref: ${{ inputs.build_ref }}
+          fetch-depth: 0
+          fetch-tags: true
           submodules: false
 
       - name: Checkout media submodules (prebuilt native)
@@ -121,15 +132,14 @@ jobs:
 
           chmod +x gradlew
 
-      - name: Build APK and prepare release files
-        id: package
+      - name: Build APK
+        id: build
         shell: bash
         run: |
           set -euo pipefail
           VERSION_CODE="$(sed -n 's/^APP_VERSION_CODE=//p' gradle.properties | tr -d '\r')"
           VERSION_NAME="$(sed -n 's/^APP_VERSION_NAME=//p' gradle.properties | tr -d '\r')"
           VARIANT="${{ inputs.variant }}"
-          CHANNEL="${{ inputs.channel }}"
           BUILD_NATIVE="${{ inputs.build_native }}"
           NATIVE_ARG=""
           if [ "${BUILD_NATIVE}" != "true" ]; then
@@ -138,17 +148,13 @@ jobs:
           else
             echo "Building native libraries from source"
           fi
-          DIST_DIR="${RUNNER_TEMP}/dist"
-          mkdir -p "${DIST_DIR}"
 
           if [ "${VARIANT}" = "release" ]; then
             ./gradlew :TMessagesProj_App:assembleRelease ${NATIVE_ARG} --stacktrace
             SRC="$(find TMessagesProj_App/build/outputs/apk/release -maxdepth 1 -name '*-arm64-v8a.apk' -print -quit)"
-            APK_NAME="Mygram-${VERSION_NAME}-${VERSION_CODE}-arm64-v8a.apk"
           else
             ./gradlew :TMessagesProj_App:assembleDebug ${NATIVE_ARG} --stacktrace
             SRC="$(find TMessagesProj_App/build/outputs/apk/debug -maxdepth 1 -name '*-arm64-v8a.apk' -print -quit)"
-            APK_NAME="Mygram-${VERSION_NAME}-${VERSION_CODE}-beta.${GITHUB_RUN_NUMBER}-arm64-v8a.apk"
           fi
 
           if [ -z "${SRC}" ] || [ ! -f "${SRC}" ]; then
@@ -157,47 +163,198 @@ jobs:
             exit 1
           fi
 
-          cp "${SRC}" "${DIST_DIR}/${APK_NAME}"
-          (cd "${DIST_DIR}" && sha256sum "${APK_NAME}" > "${APK_NAME}.sha256")
-
+          APK_RAW="$(realpath "${SRC}")"
           {
+            echo "apk_raw=${APK_RAW}"
             echo "version_code=${VERSION_CODE}"
             echo "version_name=${VERSION_NAME}"
+          } >> "${GITHUB_OUTPUT}"
+          ls -lh "${APK_RAW}"
+
+      - name: Allocate tag and prepare release files
+        id: package
+        shell: bash
+        run: |
+          set -euo pipefail
+          BASE_VERSION="$(sed -n 's/^APP_VERSION_NAME=//p' gradle.properties | tr -d '\r' | cut -d- -f1)"
+          if [ -z "${BASE_VERSION}" ]; then
+            echo "APP_VERSION_NAME is missing from gradle.properties"
+            exit 1
+          fi
+
+          CHANNEL="${{ inputs.channel }}"
+          PREFIX="v${BASE_VERSION}-${CHANNEL}."
+
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git fetch origin '+refs/heads/*:refs/remotes/origin/*' --tags --force
+
+          MAX_N="$(git ls-remote --tags --refs origin "refs/tags/${PREFIX}*" \
+            | sed -n "s#.*refs/tags/${PREFIX}\\([0-9][0-9]*\\)\$#\\1#p" \
+            | sort -n | tail -n1 || true)"
+          N=$(( ${MAX_N:-0} + 1 ))
+          TAG=""
+          for attempt in $(seq 1 50); do
+            while git ls-remote --exit-code --tags origin "refs/tags/${PREFIX}${N}" >/dev/null 2>&1; do
+              N=$((N + 1))
+            done
+            CANDIDATE="v${BASE_VERSION}-${CHANNEL}.${N}"
+            git tag -a "${CANDIDATE}" -m "Mygram ${CANDIDATE}" HEAD
+            if git push origin "refs/tags/${CANDIDATE}" >/dev/null 2>&1; then
+              TAG="${CANDIDATE}"
+              break
+            fi
+            git tag -d "${CANDIDATE}" >/dev/null 2>&1 || true
+            N=$((N + 1))
+          done
+          if [ -z "${TAG}" ]; then
+            echo "Failed to allocate a unique release tag"
+            exit 1
+          fi
+          echo "Allocated tag: ${TAG}"
+
+          BUILD_SHA="$(git rev-parse HEAD)"
+          SHORT_SHA="$(git rev-parse --short=7 HEAD)"
+          SAFE_TAG="${TAG#v}"
+          APK_NAME="Mygram-${SAFE_TAG}-arm64-v8a.apk"
+          SHA_NAME="${APK_NAME}.sha256"
+          DIST_DIR="${RUNNER_TEMP}/dist"
+          rm -rf "${DIST_DIR}"
+          mkdir -p "${DIST_DIR}"
+          cp "${{ steps.build.outputs.apk_raw }}" "${DIST_DIR}/${APK_NAME}"
+          (cd "${DIST_DIR}" && sha256sum "${APK_NAME}" > "${SHA_NAME}")
+
+          {
+            echo "tag=${TAG}"
+            echo "safe_tag=${SAFE_TAG}"
+            echo "base_version=${BASE_VERSION}"
+            echo "build_sha=${BUILD_SHA}"
+            echo "short_sha=${SHORT_SHA}"
             echo "apk_name=${APK_NAME}"
             echo "apk_path=${DIST_DIR}/${APK_NAME}"
-            echo "sha_path=${DIST_DIR}/${APK_NAME}.sha256"
-            echo "channel=${CHANNEL}"
+            echo "sha_path=${DIST_DIR}/${SHA_NAME}"
+            echo "version_code=${{ steps.build.outputs.version_code }}"
+            echo "version_name=${{ steps.build.outputs.version_name }}"
           } >> "${GITHUB_OUTPUT}"
-
           ls -lh "${DIST_DIR}"
+
+      - name: Generate release notes
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ inputs.pr_number }}
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.package.outputs.tag }}"
+          CHANNEL="${{ inputs.channel }}"
+          BASE_VERSION="${{ steps.package.outputs.base_version }}"
+          BUILD_SHA="${{ steps.package.outputs.build_sha }}"
+          SHORT_SHA="${{ steps.package.outputs.short_sha }}"
+          VERSION_CODE="${{ steps.package.outputs.version_code }}"
+          REPO_URL="https://github.com/${GITHUB_REPOSITORY}"
+          NOTES="${RUNNER_TEMP}/release-notes.md"
+
+          commit_list() {
+            local range="$1"
+            local out
+            out="$(git log --no-merges --pretty=format:'- %s (%h)' "${range}" 2>/dev/null || true)"
+            if [ -z "${out}" ]; then
+              out="- 无新提交"
+            fi
+            printf '%s\n' "${out}"
+          }
+
+          author_list() {
+            local range="$1"
+            local out
+            out="$(git log --no-merges --pretty=format:'%an' "${range}" 2>/dev/null | sort -u | awk 'NF{printf "%s%s", (n++ ? " " : ""), $0}' || true)"
+            if [ -z "${out}" ]; then
+              out="（暂无）"
+            fi
+            printf '%s\n' "${out}"
+          }
+
+          if [ "${CHANNEL}" = "beta" ]; then
+            PREV_BETA="$(git tag --list "v${BASE_VERSION}-beta.*" | grep -vx "${TAG}" | sort -V | tail -n1 || true)"
+            if [ -n "${PREV_BETA}" ]; then
+              DELTA_RANGE="${PREV_BETA}..${BUILD_SHA}"
+              DELTA_TITLE="本次新增（${PREV_BETA} → ${TAG}）"
+            else
+              DELTA_RANGE="origin/main..${BUILD_SHA}"
+              DELTA_TITLE="本次新增（${TAG}）"
+            fi
+            CUMULATIVE_RANGE="origin/main..${BUILD_SHA}"
+            DELTA_COMMITS="$(commit_list "${DELTA_RANGE}")"
+            CUMULATIVE_COMMITS="$(commit_list "${CUMULATIVE_RANGE}")"
+            AUTHORS="$(author_list "${CUMULATIVE_RANGE}")"
+
+            cat > "${NOTES}" <<MYGRAM_NOTES_EOF
+          ## 🧪 Beta: ${TAG}
+
+          - 渠道：beta（预发布）
+          - 编译提交：${SHORT_SHA}（完整：${BUILD_SHA}）
+          - 提交链接：${REPO_URL}/commit/${BUILD_SHA}
+          - 版本：${BASE_VERSION}（versionCode ${VERSION_CODE}）
+
+          ### 📝 ${DELTA_TITLE}
+          ${DELTA_COMMITS}
+
+          ### 📚 累计更新（包含 ${BASE_VERSION} 当前 Beta 周期全部内容）
+          ${CUMULATIVE_COMMITS}
+
+          ### 👥 贡献者
+          ${AUTHORS}
+
+          **Full Changelog**: ${REPO_URL}/compare/main...${TAG}
+          MYGRAM_NOTES_EOF
+          else
+            PREV_RELEASE="$(git tag --list 'v*-release.*' | grep -vx "${TAG}" | sort -V | tail -n1 || true)"
+            if [ -n "${PREV_RELEASE}" ]; then
+              CHANGES_RANGE="${PREV_RELEASE}..${BUILD_SHA}"
+              CHANGES_TITLE="更新内容（${PREV_RELEASE} → ${TAG}）"
+              FULL_CHANGELOG="${REPO_URL}/compare/${PREV_RELEASE}...${TAG}"
+            else
+              CHANGES_RANGE="${BUILD_SHA}"
+              CHANGES_TITLE="首次正式发布（当前仓库提交记录）"
+              FULL_CHANGELOG=""
+            fi
+            COMMITS="$(commit_list "${CHANGES_RANGE}")"
+            AUTHORS="$(author_list "${CHANGES_RANGE}")"
+            PR_LINE=""
+            if [ -n "${PR_NUMBER:-}" ]; then
+              PR_LINE="- 合并 PR：#${PR_NUMBER}"
+            fi
+            CHANGELOG_FOOTER=""
+            if [ -n "${FULL_CHANGELOG}" ]; then
+              CHANGELOG_FOOTER=$'\n'"**Full Changelog**: ${FULL_CHANGELOG}"
+            fi
+
+            cat > "${NOTES}" <<MYGRAM_NOTES_EOF
+          ## 🚀 Release: ${TAG}
+
+          - 渠道：release（正式版）
+          - 编译提交：${SHORT_SHA}（完整：${BUILD_SHA}）
+          - 提交链接：${REPO_URL}/commit/${BUILD_SHA}
+          - 版本：${BASE_VERSION}（versionCode ${VERSION_CODE}）
+          ${PR_LINE}
+
+          ### 📝 ${CHANGES_TITLE}
+          ${COMMITS}
+
+          ### 👥 贡献者
+          ${AUTHORS}${CHANGELOG_FOOTER}
+          MYGRAM_NOTES_EOF
+          fi
+
+          cat "${NOTES}"
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v7
         with:
-          name: ${{ inputs.artifact_name }}-${{ github.run_number }}
+          name: ${{ inputs.artifact_name }}-${{ steps.package.outputs.safe_tag }}
           path: ${{ runner.temp }}/dist/*
           if-no-files-found: error
           retention-days: 14
-
-      - name: Write release notes
-        shell: bash
-        run: |
-          set -euo pipefail
-          cat > "${RUNNER_TEMP}/release-notes.md" <<EOF
-          ## Mygram ${{ steps.package.outputs.version_name }} (${{ steps.package.outputs.version_code }})
-
-          - 渠道：${{ inputs.channel }}
-          - 提交：${{ github.sha }}
-          - 构建时间：$(date -u '+%Y-%m-%d %H:%M:%S UTC')
-
-          ### 安装包
-
-          - `${{ steps.package.outputs.apk_name }}`
-          - SHA-256：见同名 `.sha256` 文件
-
-          > 这是自动构建产物。未配置签名密钥时使用 debug 签名，仅供测试；正式发布请在仓库 Secrets 中配置 `KEYSTORE_JKS`、`KEYSTORE_PASSWORD`、`KEY_ALIAS`、`KEY_PASSWORD`。
-          EOF
-          cat "${RUNNER_TEMP}/release-notes.md"
 
       - name: Publish beta pre-release
         if: ${{ inputs.channel == 'beta' }}
@@ -206,19 +363,18 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          TAG="v${{ steps.package.outputs.version_name }}-beta.${{ github.run_number }}"
-          TITLE="Mygram ${{ steps.package.outputs.version_name }} Beta #${{ github.run_number }}"
+          TAG="${{ steps.package.outputs.tag }}"
           APK="${{ steps.package.outputs.apk_path }}"
           SHA="${{ steps.package.outputs.sha_path }}"
           NOTES="${RUNNER_TEMP}/release-notes.md"
-          if gh release view "${TAG}" >/dev/null 2>&1; then
-            gh release upload "${TAG}" "${APK}" "${SHA}" --clobber
-          else
-            gh release create "${TAG}" "${APK}" "${SHA}" \
-              --target "${GITHUB_SHA}" \
-              --title "${TITLE}" \
+          if ! gh release create "${TAG}" "${APK}" "${SHA}" \
+              --verify-tag \
+              --title "Mygram ${TAG}" \
               --notes-file "${NOTES}" \
-              --prerelease
+              --prerelease; then
+            echo "Beta release creation failed; rolling back tag ${TAG}"
+            git push origin ":refs/tags/${TAG}" || true
+            exit 1
           fi
 
       - name: Publish release
@@ -228,16 +384,15 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          TAG="v${{ steps.package.outputs.version_name }}"
-          TITLE="Mygram ${{ steps.package.outputs.version_name }}"
+          TAG="${{ steps.package.outputs.tag }}"
           APK="${{ steps.package.outputs.apk_path }}"
           SHA="${{ steps.package.outputs.sha_path }}"
           NOTES="${RUNNER_TEMP}/release-notes.md"
-          if gh release view "${TAG}" >/dev/null 2>&1; then
-            gh release upload "${TAG}" "${APK}" "${SHA}" --clobber
-          else
-            gh release create "${TAG}" "${APK}" "${SHA}" \
-              --target "${GITHUB_SHA}" \
-              --title "${TITLE}" \
-              --notes-file "${NOTES}"
+          if ! gh release create "${TAG}" "${APK}" "${SHA}" \
+              --verify-tag \
+              --title "Mygram ${TAG}" \
+              --notes-file "${NOTES}"; then
+            echo "Release creation failed; rolling back tag ${TAG}"
+            git push origin ":refs/tags/${TAG}" || true
+            exit 1
           fi

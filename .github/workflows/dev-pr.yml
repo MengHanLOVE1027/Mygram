@@ -1,0 +1,104 @@
+name: Dev → Main PR
+
+on:
+  push:
+    branches: [dev]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  create-pr:
+    name: Create or update PR to main
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout dev
+        uses: actions/checkout@v7
+        with:
+          ref: dev
+          fetch-depth: 0
+
+      - name: Get version
+        id: version
+        shell: bash
+        run: |
+          set -euo pipefail
+          APP_NAME="$(sed -n 's/^APP_VERSION_NAME=//p' gradle.properties | tr -d '\r')"
+          BASE_VERSION="${APP_NAME%%-*}"
+          if [ -z "${BASE_VERSION}" ]; then
+            echo "APP_VERSION_NAME is missing from gradle.properties"
+            exit 1
+          fi
+          echo "base=${BASE_VERSION}" >> "${GITHUB_OUTPUT}"
+          echo "Base version: ${BASE_VERSION}"
+
+      - name: Build PR body
+        id: body
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          BASE_VERSION="${{ steps.version.outputs.base }}"
+          git fetch origin '+refs/heads/main:refs/remotes/origin/main' '+refs/heads/dev:refs/remotes/origin/dev' --tags --force
+
+          COMMITS="$(git log --no-merges --pretty=format:'- %s (%h)' origin/main..HEAD || true)"
+          if [ -z "${COMMITS}" ]; then
+            COMMITS="- 无新提交"
+          fi
+
+          AUTHORS="$(gh api "repos/${GITHUB_REPOSITORY}/compare/main...dev" \
+            --jq '[.commits[]? | select(.author.login != "github-actions[bot]") | .author.login // empty] | unique | map("@" + .) | join(" ")' \
+            2>/dev/null || true)"
+          if [ -z "${AUTHORS}" ]; then
+            AUTHORS="（暂无）"
+          fi
+
+          BETA_TAGS="$(git tag --list "v${BASE_VERSION}-beta.*" | sort -V | sed 's/^/- /' || true)"
+          if [ -z "${BETA_TAGS}" ]; then
+            BETA_TAGS="- 暂无 Beta 构建"
+          fi
+
+          BODY_FILE="${RUNNER_TEMP}/pr-body.md"
+          cat > "${BODY_FILE}" <<PR_BODY_EOF
+          ## 🚀 合并请求：Mygram v${BASE_VERSION}（Dev → Main）
+
+          ### 📝 本次变更
+          ${COMMITS}
+
+          ### 🧪 已构建 Beta
+          ${BETA_TAGS}
+
+          ### 👥 贡献者
+          ${AUTHORS}
+
+          ---
+
+          > 审核通过后，请仓库所有者为本 PR 添加 \`approved\` 标签。
+          > Action 会自动将本 PR 合并到 \`main\`，并触发 \`v${BASE_VERSION}-release.N\` 正式构建与发布。
+          PR_BODY_EOF
+
+          {
+            echo "BODY<<PR_BODY_DELIMITER_9F3A"
+            cat "${BODY_FILE}"
+            echo "PR_BODY_DELIMITER_9F3A"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Create or update PR
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_TITLE: "v${{ steps.version.outputs.base }}: Dev → Main"
+          PR_BODY: ${{ steps.body.outputs.BODY }}
+        run: |
+          set -euo pipefail
+          PR_NUM="$(gh pr list --base main --head dev --state open --json number --jq '.[0].number // empty')"
+          if [ -n "${PR_NUM}" ]; then
+            echo "Updating existing PR #${PR_NUM}"
+            gh pr edit "${PR_NUM}" --title "${PR_TITLE}" --body "${PR_BODY}"
+          else
+            echo "Creating new PR dev -> main"
+            gh pr create --base main --head dev --title "${PR_TITLE}" --body "${PR_BODY}"
+          fi

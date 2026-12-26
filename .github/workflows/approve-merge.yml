@@ -1,0 +1,46 @@
+name: Approve & Merge Dev PR
+
+on:
+  pull_request:
+    types: [labeled]
+
+permissions:
+  contents: write
+  pull-requests: write
+  actions: write
+
+jobs:
+  approve-merge:
+    name: Merge approved PR and trigger release
+    if: >-
+      github.event.label.name == 'approved' &&
+      github.event.pull_request.state == 'open' &&
+      github.event.pull_request.base.ref == 'main' &&
+      github.event.pull_request.head.ref == 'dev' &&
+      github.event.sender.login == github.repository_owner
+    runs-on: ubuntu-latest
+    steps:
+      - name: Merge PR and trigger Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          echo "Merging PR #${PR_NUMBER} with approved label..."
+
+          if ! gh pr merge "${PR_NUMBER}" --merge; then
+            echo "PR merge failed"
+            gh pr comment "${PR_NUMBER}" --body "❌ 自动合并失败，请检查分支冲突或 PR 状态后重试。" || true
+            exit 1
+          fi
+
+          echo "PR #${PR_NUMBER} merged; dispatching Release workflow..."
+          if ! gh workflow run release.yml --ref main -f pr_number="${PR_NUMBER}"; then
+            echo "Release workflow dispatch failed"
+            gh pr comment "${PR_NUMBER}" --body "⚠️ PR 已合并到 main，但触发 Release 工作流失败，请手动运行 Release (main) 工作流。" || true
+            exit 1
+          fi
+
+          gh pr comment "${PR_NUMBER}" --body "✅ 已自动合并到 main，并已触发 Release 构建，请查看 Actions 与 Releases 页面。" || true
+          echo "Done."
