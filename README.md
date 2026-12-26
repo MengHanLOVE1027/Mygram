@@ -144,6 +144,8 @@ Mygram 是一个基于 **Nekogram（Telegram Android 分支）** 改造的自托
 
 发版流程：`dev` 开发 → 自动创建 PR → 仓库所有者审核后添加 `approved` 标签 → 自动合并到 `main` → 自动编译并发布正式版。
 
+提交信息与 Issue/PR 标签的使用约定见 [CONTRIBUTING.md](CONTRIBUTING.md)。
+
 标签基准版本取自 `gradle.properties` 的 `APP_VERSION_NAME`（当前为 `13.4.6`），同版本的不同构建通过递增编号区分：`N` 在每个基准版本下从 1 开始分别累计，例如 `v13.4.6-beta.1`、`v13.4.6-beta.2`、`v13.4.6-release.1`、`v13.4.6-release.2`。
 
 | 分支 / 事件 | 工作流 | 构建类型 | 产物与发布 |
