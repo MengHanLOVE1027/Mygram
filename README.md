@@ -163,11 +163,13 @@ Mygram 是一个基于 **Nekogram（Telegram Android 分支）** 改造的自托
 - **默认使用 `ci/prebuilt-native/arm64-v8a/` 中的预编译原生库**（`libtmessages.49.so`、`libtwidget.so`），跳过耗时的 C++/NDK 全量编译，使普通 Java/Kotlin 改动的云端构建显著提速；修改原生代码后，可在 Actions 页面手动触发并勾选 `build_native`，或本地执行不带 `-PprebuiltNative=true` 的完整构建。
 - Sentry 符号/ProGuard/源码上传仅在存在 `sentry.properties` 或 `SENTRY_AUTH_TOKEN` 时启用，未配置时自动跳过，不会导致 Release 构建失败。
 - 未配置签名密钥时，CI 构建会使用仓库内 `ci/debug.keystore` 公共调试密钥签名（仅用于测试，切勿用于正式分发）；正式发布请在仓库 Secrets 中配置签名。
+- 本地提交与发布标签默认使用 GPG 签名（密钥指纹 `6322A55B99883B052F416B529ECAF7D904D58B71`）；CI 通过仓库 Secret `GPG_PRIVATE_KEY` 为 `v*-beta.N` / `v*-release.N` 标签签名，对应公钥已绑定到 GitHub 账号，因此提交与标签在 GitHub 上显示“已验证”。
 
-### 可选 Secrets
+### Secrets
 
 | Secret | 说明 |
 | --- | --- |
+| `GPG_PRIVATE_KEY` | 发布标签签名用 GPG 私钥（ASCII Armor）；未配置时发布工作流会失败，避免产出未签名的版本标签 |
 | `KEYSTORE_JKS` | 签名证书文件内容（Base64） |
 | `KEYSTORE_PASSWORD` | 证书库密码 |
 | `KEY_ALIAS` | 签名证书别名 |
@@ -176,7 +178,7 @@ Mygram 是一个基于 **Nekogram（Telegram Android 分支）** 改造的自托
 | `MAPS_API_KEY` | 可选，写入 `local.properties` 的 `mapsApiKey` |
 | `SENTRY_PROPERTIES` | 可选，写入 `sentry.properties` |
 
-未配置上述 Secrets 也可以直接完成构建与发版。
+除 `GPG_PRIVATE_KEY`（发布签名必需）外，其余 Secrets 均为可选项，未配置也可以直接完成构建与发版。
 
 ## 本地构建客户端
 
