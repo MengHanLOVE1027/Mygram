@@ -6768,7 +6768,6 @@ public class AndroidUtilities {
     public static String getBuildVersionInfo() {
         try {
             PackageInfo pInfo = ApplicationLoader.applicationContext.getPackageManager().getPackageInfo(ApplicationLoader.applicationContext.getPackageName(), 0);
-            int code = pInfo.versionCode / 10;
             String abi = BuildConfig.BUILD_TYPE + " " + Build.SUPPORTED_ABIS[0];
             String versionName = pInfo.versionName == null ? "unknown" : pInfo.versionName;
             if (!versionName.startsWith("v") && !versionName.startsWith("V")) {
@@ -6778,7 +6777,8 @@ public class AndroidUtilities {
             if (!buildVersion.startsWith("v") && !buildVersion.startsWith("V")) {
                 buildVersion = "v" + buildVersion;
             }
-            return formatString(R.string.NekogramVersion, String.format(Locale.US, "%s (%d) %s", versionName, code, abi), String.format(Locale.US, "%s (%d)", buildVersion, BuildConfig.BUILD_VERSION), "@Duang");
+            String commitShort = BuildConfig.GIT_COMMIT_SHORT == null || BuildConfig.GIT_COMMIT_SHORT.isEmpty() ? "unknown" : BuildConfig.GIT_COMMIT_SHORT;
+            return formatString(R.string.NekogramVersion, String.format(Locale.US, "%s (%s) %s", versionName, commitShort, abi), String.format(Locale.US, "%s (%s)", buildVersion, commitShort), "@Duang");
         } catch (Exception e) {
             FileLog.e(e);
         }

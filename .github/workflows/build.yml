@@ -159,10 +159,12 @@ jobs:
           TAG_COUNT="$(git ls-remote --tags --refs origin 'refs/tags/v*' | wc -l | tr -d ' ')"
           BUILD_SEQ=$(( TAG_COUNT + 1 ))
           VERSION_CODE_BASE=$(( BASE_CODE * 1000 + BUILD_SEQ ))
+          GIT_COMMIT="$(git rev-parse --short=7 HEAD | cut -c1-7)"
           echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
           echo "base_version=${BASE_VERSION}" >> "${GITHUB_OUTPUT}"
           echo "version_code_base=${VERSION_CODE_BASE}" >> "${GITHUB_OUTPUT}"
-          echo "Resolved build version: ${TAG} (versionCode base ${VERSION_CODE_BASE})"
+          echo "git_commit=${GIT_COMMIT}" >> "${GITHUB_OUTPUT}"
+          echo "Resolved build version: ${TAG} (versionCode base ${VERSION_CODE_BASE}, commit ${GIT_COMMIT})"
 
       - name: Build APK
         id: build
@@ -171,6 +173,7 @@ jobs:
           set -euo pipefail
           VERSION_CODE_BASE="${{ steps.version.outputs.version_code_base }}"
           VERSION_NAME="${{ steps.version.outputs.tag }}"
+          GIT_COMMIT="${{ steps.version.outputs.git_commit }}"
           VARIANT="${{ inputs.variant }}"
           BUILD_NATIVE="${{ inputs.build_native }}"
           NATIVE_ARG=""
@@ -182,10 +185,10 @@ jobs:
           fi
 
           if [ "${VARIANT}" = "release" ]; then
-            ./gradlew :TMessagesProj_App:assembleRelease ${NATIVE_ARG} -PAPP_VERSION_NAME="${VERSION_NAME}" -PTG_APP_VERSION_NAME="${VERSION_NAME}" -PAPP_VERSION_CODE="${VERSION_CODE_BASE}" -PTG_APP_VERSION_CODE="${VERSION_CODE_BASE}" --stacktrace
+            ./gradlew :TMessagesProj_App:assembleRelease ${NATIVE_ARG} -PAPP_VERSION_NAME="${VERSION_NAME}" -PTG_APP_VERSION_NAME="${VERSION_NAME}" -PAPP_VERSION_CODE="${VERSION_CODE_BASE}" -PTG_APP_VERSION_CODE="${VERSION_CODE_BASE}" -PAPP_GIT_COMMIT="${GIT_COMMIT}" --stacktrace
             SRC="$(find TMessagesProj_App/build/outputs/apk/release -maxdepth 1 -name '*-arm64-v8a.apk' -print -quit)"
           else
-            ./gradlew :TMessagesProj_App:assembleDebug ${NATIVE_ARG} -PAPP_VERSION_NAME="${VERSION_NAME}" -PTG_APP_VERSION_NAME="${VERSION_NAME}" -PAPP_VERSION_CODE="${VERSION_CODE_BASE}" -PTG_APP_VERSION_CODE="${VERSION_CODE_BASE}" --stacktrace
+            ./gradlew :TMessagesProj_App:assembleDebug ${NATIVE_ARG} -PAPP_VERSION_NAME="${VERSION_NAME}" -PTG_APP_VERSION_NAME="${VERSION_NAME}" -PAPP_VERSION_CODE="${VERSION_CODE_BASE}" -PTG_APP_VERSION_CODE="${VERSION_CODE_BASE}" -PAPP_GIT_COMMIT="${GIT_COMMIT}" --stacktrace
             SRC="$(find TMessagesProj_App/build/outputs/apk/debug -maxdepth 1 -name '*-arm64-v8a.apk' -print -quit)"
           fi
 

@@ -12,6 +12,25 @@ plugins {
 
 def usePrebuiltNative = project.findProperty('prebuiltNative') == 'true'
 
+def gitCommitShort = { ->
+    def fromProp = project.findProperty('APP_GIT_COMMIT')
+    if (fromProp != null && fromProp.toString().trim()) {
+        return fromProp.toString().trim().take(7)
+    }
+    def envSha = System.getenv('GITHUB_SHA')
+    if (envSha != null && envSha.trim().length() >= 7) {
+        return envSha.trim().take(7)
+    }
+    try {
+        def proc = ['git', 'rev-parse', '--short=7', 'HEAD'].execute(null, rootProject.projectDir)
+        if (proc.waitFor() == 0) {
+            def out = proc.inStream.text.trim()
+            if (out) return out.take(7)
+        }
+    } catch (Exception ignored) {}
+    return 'unknown'
+}()
+
 tlReaders {
     schemaDir = file("$rootDir/TMessagesProj_AppTests/tlscheme")
     tlrpcFile = file("$projectDir/src/main/java/org/telegram/tgnet/TLRPC.java")
@@ -204,6 +223,7 @@ android {
             buildConfigField("String","VERSION_NAME","\"${APP_VERSION_NAME}\"")
             buildConfigField("long", "BUILD_VERSION", "${TG_APP_VERSION_CODE}")
             buildConfigField("String","BUILD_VERSION_STRING","\"${TG_APP_VERSION_NAME}\"")
+            buildConfigField("String","GIT_COMMIT_SHORT","\"${gitCommitShort}\"")
             buildConfigField("boolean", "DEBUG_VERSION", "false")
             buildConfigField("boolean", "DEBUG_PRIVATE_VERSION", "false")
 
@@ -219,6 +239,7 @@ android {
             buildConfigField("String","VERSION_NAME","\"${APP_VERSION_NAME}\"")
             buildConfigField("long", "BUILD_VERSION", "${TG_APP_VERSION_CODE}")
             buildConfigField("String","BUILD_VERSION_STRING","\"${TG_APP_VERSION_NAME}\"")
+            buildConfigField("String","GIT_COMMIT_SHORT","\"${gitCommitShort}\"")
             buildConfigField("boolean", "DEBUG_VERSION", "false")
             buildConfigField("boolean", "DEBUG_PRIVATE_VERSION", "false")
 
