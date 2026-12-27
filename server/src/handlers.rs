@@ -10,8 +10,9 @@ use rand::RngCore;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::collections::HashSet;
 
-use crate::auth::{auth_from_headers, issue_token, AuthUser};
+use crate::auth::{auth_from_headers, issue_device_token, issue_token, AuthUser};
 use crate::error::{ApiError, ApiResult};
 use crate::repo::{
     chat_json, chat_settings, clean_rights, default_admin_rights, default_chat_settings,
@@ -346,7 +347,8 @@ pub async fn login(State(state): State<AppState>, Json(req): Json<LoginReq>) -> 
 pub struct ChangePasswordReq {
     pub old_password: String,
     pub new_password: String,
-    pub vault: String,
+    #[serde(default)]
+    pub vault: Option<String>,
 }
 
 const LEGACY_E2EE_KEYS_SQL: &str =
@@ -412,7 +414,9 @@ pub async fn change_password(
     if req.old_password == req.new_password {
         return Err(ApiError::bad_request("new password must be different from the current password"));
     }
-    validate_vault_blob(&req.vault)?;
+    if let Some(ref vault) = req.vault {
+        validate_vault_blob(vault)?;
+    }
     let mut conn = state.db.lock().unwrap();
     let auth = auth_from_headers(&headers, &conn, &state.secret)?;
     let old_hash: Option<String> = conn.query_row("SELECT password_hash FROM users WHERE id = ?1", params![auth.id], |r| r.get(0)).optional()?;
@@ -429,11 +433,14 @@ pub async fn change_password(
     let now = now_ms();
     let tx = conn.transaction()?;
     tx.execute("UPDATE users SET password_hash = ?1, auth_version = auth_version + 1 WHERE id = ?2", params![new_hash, auth.id])?;
-    tx.execute(
-        "INSERT INTO e2ee_vault (user_id, blob, revision, updated_at) VALUES (?1, ?2, 1, ?3) \
-         ON CONFLICT(user_id) DO UPDATE SET blob = excluded.blob, revision = e2ee_vault.revision + 1, updated_at = excluded.updated_at",
-        params![auth.id, req.vault, now],
-    )?;
+    if let Some(ref vault) = req.vault {
+        // Legacy clients still send their password-encrypted identity backup.
+        // New clients use per-device keys and omit this field entirely.
+        tx.execute(
+            "INSERT INTO e2ee_vault (user_id, blob, revision, updated_at) VALUES (?1, ?2, 1, ?3) ON CONFLICT(user_id) DO UPDATE SET blob = excluded.blob, revision = e2ee_vault.revision + 1, updated_at = excluded.updated_at",
+            params![auth.id, vault, now],
+        )?;
+    }
     tx.execute(LEGACY_E2EE_KEYS_SQL, params![auth.id])?;
     let version: i64 = tx.query_row("SELECT auth_version FROM users WHERE id = ?1", params![auth.id], |r| r.get(0))?;
     let user = fetch_user(&tx, auth.id)?.ok_or_else(|| ApiError::not_found("user not found"))?;
@@ -443,7 +450,10 @@ pub async fn change_password(
     // Old sockets receive this event, then websocket close code 4001; they must not auto-reconnect with the old token.
     state.emit(vec![auth.id], json!({ "type": "session.revoked", "data": { "reason": "password_changed" } }));
     crate::log::info("AUTH", format!("password changed uid={}", auth.id));
-    let token = issue_token(&state.secret, auth.id, version);
+    let token = match auth.device_id.as_deref() {
+        Some(device_id) => issue_device_token(&state.secret, auth.id, version, device_id),
+        None => issue_token(&state.secret, auth.id, version),
+    };
     Ok(Json(json!({ "user": user, "token": token })))
 }
 
@@ -451,6 +461,17 @@ pub async fn change_password(
 #[serde(rename_all = "camelCase")]
 pub struct PutKeyReq {
     pub public_key: String,
+}
+
+fn validate_public_key_value(raw: &str) -> ApiResult<String> {
+    let pk = raw.trim();
+    if pk.is_empty() || pk.len() > 512 || !pk.starts_with("ec1:") {
+        return Err(ApiError::bad_request("invalid public key"));
+    }
+    if !pk[4..].chars().all(|c| c.is_ascii_alphanumeric() || c == '+' || c == '/' || c == '=' || c == '-' || c == '_') {
+        return Err(ApiError::bad_request("invalid public key encoding"));
+    }
+    Ok(pk.to_string())
 }
 
 /// Upload the client's device-bound E2EE public key (ECDH P-256, X.509 DER base64).
@@ -461,15 +482,168 @@ pub async fn put_public_key(
 ) -> ApiResult<Json<Value>> {
     let conn = state.db.lock().unwrap();
     let auth = auth_from_headers(&headers, &conn, &state.secret)?;
-    let pk = req.public_key.trim();
-    if pk.is_empty() || pk.len() > 512 || !pk.starts_with("ec1:") {
-        return Err(ApiError::bad_request("invalid public key"));
-    }
-    if !pk[4..].chars().all(|c| c.is_ascii_alphanumeric() || c == '+' || c == '/' || c == '=' || c == '-' || c == '_') {
-        return Err(ApiError::bad_request("invalid public key encoding"));
-    }
-    conn.execute("UPDATE users SET public_key = ?1 WHERE id = ?2", params![pk, auth.id])?;
+    let pk = validate_public_key_value(&req.public_key)?;
+    conn.execute("UPDATE users SET public_key = ?1 WHERE id = ?2", params![pk.as_str(), auth.id])?;
     Ok(Json(json!({ "ok": true, "publicKey": pk })))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RegisterDeviceReq {
+    pub device_id: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub platform: Option<String>,
+    pub public_key: String,
+}
+
+fn validate_device_id(raw: &str) -> ApiResult<String> {
+    let id = raw.trim();
+    if id.is_empty() || id.len() > 128 || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+        return Err(ApiError::bad_request("invalid device id"));
+    }
+    Ok(id.to_string())
+}
+
+fn device_json(row: &rusqlite::Row<'_>, current: Option<&str>) -> rusqlite::Result<Value> {
+    let device_id: String = row.get("device_id")?;
+    let is_current = current == Some(device_id.as_str());
+    Ok(json!({
+        "deviceId": device_id,
+        "name": row.get::<_, String>("name")?,
+        "platform": row.get::<_, String>("platform")?,
+        "publicKey": row.get::<_, String>("public_key")?,
+        "createdAt": row.get::<_, i64>("created_at")?,
+        "lastSeenAt": row.get::<_, i64>("last_seen_at")?,
+        "current": is_current,
+    }))
+}
+
+/// Bind the current login token to a freshly generated per-device key. The
+/// registration is idempotent for the same device and key, so reconnect/startup
+/// can safely call it again to refresh the device-bound token.
+pub async fn register_device(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<RegisterDeviceReq>,
+) -> ApiResult<Json<Value>> {
+    let device_id = validate_device_id(&req.device_id)?;
+    let public_key = validate_public_key_value(&req.public_key)?;
+    let name: String = req.name.unwrap_or_default().trim().chars().take(80).collect();
+    let platform: String = req.platform.unwrap_or_default().trim().chars().take(32).collect();
+    let mut conn = state.db.lock().unwrap();
+    let auth = auth_from_headers(&headers, &conn, &state.secret)?;
+    let now = now_ms();
+    let tx = conn.transaction()?;
+    let existing: Option<(String, i64, i64)> = tx
+        .query_row(
+            "SELECT public_key, revoked_at, created_at FROM e2ee_devices WHERE user_id = ?1 AND device_id = ?2",
+            params![auth.id, device_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let created_at;
+    if let Some((old_key, revoked_at, old_created_at)) = existing {
+        if revoked_at != 0 {
+            return Err(ApiError::device_revoked("this device has been removed; please sign in again"));
+        }
+        if old_key != public_key {
+            return Err(ApiError::conflict("device id is already registered with a different key"));
+        }
+        created_at = old_created_at;
+        tx.execute(
+            "UPDATE e2ee_devices SET name = ?1, platform = ?2, last_seen_at = ?3 WHERE user_id = ?4 AND device_id = ?5",
+            params![name, platform, now, auth.id, device_id],
+        )?;
+    } else {
+        created_at = now;
+        tx.execute(
+            "INSERT INTO e2ee_devices (user_id, device_id, name, platform, public_key, created_at, last_seen_at, revoked_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, 0)",
+            params![auth.id, device_id, name, platform, public_key, now],
+        )?;
+    }
+    // Legacy clients only know this single account-level key. Point it at the
+    // newest active device; new clients encrypt to every active key instead.
+    tx.execute("UPDATE users SET public_key = ?1 WHERE id = ?2", params![public_key, auth.id])?;
+    let version: i64 = tx.query_row("SELECT auth_version FROM users WHERE id = ?1", params![auth.id], |r| r.get(0))?;
+    tx.commit()?;
+    drop(conn);
+    let current = auth.device_id.as_deref();
+    let device = {
+        let conn = state.db.lock().unwrap();
+        conn.query_row(
+            "SELECT device_id, name, platform, public_key, created_at, last_seen_at FROM e2ee_devices WHERE user_id = ?1 AND device_id = ?2",
+            params![auth.id, device_id],
+            |r| device_json(r, current),
+        )?
+    };
+    let token = issue_device_token(&state.secret, auth.id, version, &device_id);
+    crate::log::info("AUTH", format!("device registered uid={} device_id={} created_at={}", auth.id, device_id, created_at));
+    Ok(Json(json!({ "token": token, "device": device })))
+}
+
+pub async fn list_devices(State(state): State<AppState>, headers: HeaderMap) -> ApiResult<Json<Value>> {
+    let conn = state.db.lock().unwrap();
+    let auth = auth_from_headers(&headers, &conn, &state.secret)?;
+    let current = auth.device_id.as_deref();
+    let mut stmt = conn.prepare(
+        "SELECT device_id, name, platform, public_key, created_at, last_seen_at FROM e2ee_devices WHERE user_id = ?1 AND revoked_at = 0 ORDER BY last_seen_at DESC, created_at DESC",
+    )?;
+    let rows = stmt.query_map(params![auth.id], |r| device_json(r, current))?;
+    let devices: Vec<Value> = rows.filter_map(|r| r.ok()).collect();
+    Ok(Json(json!({ "devices": devices })))
+}
+
+pub async fn revoke_device(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(device_id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    let device_id = validate_device_id(&device_id)?;
+    let mut conn = state.db.lock().unwrap();
+    let auth = auth_from_headers(&headers, &conn, &state.secret)?;
+    if auth.device_id.as_deref() == Some(device_id.as_str()) {
+        return Err(ApiError::bad_request("cannot remove the device you are using"));
+    }
+    let now = now_ms();
+    let tx = conn.transaction()?;
+    let target: Option<(String, i64)> = tx
+        .query_row(
+            "SELECT public_key, revoked_at FROM e2ee_devices WHERE user_id = ?1 AND device_id = ?2",
+            params![auth.id, device_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((old_key, revoked_at)) = target else {
+        return Err(ApiError::not_found("device not found"));
+    };
+    if revoked_at != 0 {
+        return Ok(Json(json!({ "ok": true })));
+    }
+    tx.execute(
+        "UPDATE e2ee_devices SET revoked_at = ?1 WHERE user_id = ?2 AND device_id = ?3",
+        params![now, auth.id, device_id],
+    )?;
+    let current_public_key: String = tx.query_row("SELECT public_key FROM users WHERE id = ?1", params![auth.id], |r| r.get(0))?;
+    if current_public_key == old_key {
+        let replacement: Option<String> = tx
+            .query_row(
+                "SELECT public_key FROM e2ee_devices WHERE user_id = ?1 AND revoked_at = 0 ORDER BY last_seen_at DESC LIMIT 1",
+                params![auth.id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        tx.execute("UPDATE users SET public_key = ?1 WHERE id = ?2", params![replacement.unwrap_or_default(), auth.id])?;
+    }
+    write_audit_log(&tx, Some(auth.id), "device.revoke", &device_id);
+    tx.commit()?;
+    drop(conn);
+    // Only the matching socket is closed by ws.rs; other devices of this
+    // account keep receiving updates normally.
+    state.emit(vec![auth.id], json!({ "type": "device.revoked", "data": { "deviceId": device_id } }));
+    crate::log::info("AUTH", format!("device revoked uid={} device_id={}", auth.id, device_id));
+    Ok(Json(json!({ "ok": true })))
 }
 
 pub async fn get_me(State(state): State<AppState>, headers: HeaderMap) -> ApiResult<Json<Value>> {
@@ -738,7 +912,35 @@ pub async fn get_chat(
         })?;
         join_requests = rows.filter_map(|x| x.ok()).collect();
     }
-    Ok(Json(json!({ "chat": chat, "members": members, "bans": bans, "joinRequests": join_requests })))
+    // Encryption keys are kept in a flat list so ordinary members can encrypt
+    // to every active device without learning which hidden member owns which
+    // key or device. This includes all active devices of the viewer as well.
+    let mut keyring: Vec<String> = Vec::new();
+    if role.is_some() {
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut stmt = conn.prepare(
+            "SELECT d.public_key FROM e2ee_devices d JOIN chat_members cm ON cm.user_id = d.user_id WHERE cm.chat_id = ?1 AND d.revoked_at = 0 AND d.public_key <> '' ORDER BY d.public_key",
+        )?;
+        let rows = stmt.query_map(params![id], |r| r.get::<_, String>(0))?;
+        for key in rows.flatten() {
+            if seen.insert(key.clone()) {
+                keyring.push(key);
+            }
+        }
+        // Members still on an older client have no per-device rows yet. Their
+        // legacy account public key is still their live encryption key, so
+        // keep including it until they upgrade and register a device.
+        let mut legacy_stmt = conn.prepare(
+            "SELECT DISTINCT u.public_key FROM users u JOIN chat_members cm ON cm.user_id = u.id WHERE cm.chat_id = ?1 AND u.public_key <> '' ORDER BY u.public_key",
+        )?;
+        let legacy_rows = legacy_stmt.query_map(params![id], |r| r.get::<_, String>(0))?;
+        for key in legacy_rows.flatten() {
+            if seen.insert(key.clone()) {
+                keyring.push(key);
+            }
+        }
+    }
+    Ok(Json(json!({ "chat": chat, "members": members, "bans": bans, "joinRequests": join_requests, "keyring": keyring })))
 }
 
 #[derive(Deserialize)]

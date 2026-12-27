@@ -1,5 +1,7 @@
 package tw.nekomimi.privatechat.net
 
+import android.os.Build
+import org.telegram.messenger.ApplicationLoader
 import com.google.gson.Gson
 import org.telegram.messenger.FileLog
 import com.google.gson.JsonElement
@@ -13,6 +15,7 @@ import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import tw.nekomimi.privatechat.MygramE2ee
 import tw.nekomimi.privatechat.MygramTls
+import tw.nekomimi.privatechat.PrivateSession
 import java.io.IOException
 import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
@@ -162,7 +165,9 @@ data class PrivateChatDetail(
     val chat: PrivateChat = PrivateChat(),
     val members: List<PrivateChatMember> = emptyList(),
     val bans: List<PrivateChatBan> = emptyList(),
-    val joinRequests: List<PrivateJoinRequest> = emptyList()
+    val joinRequests: List<PrivateJoinRequest> = emptyList(),
+    /** Active per-device public keys for every member of this chat. */
+    val keyring: List<String> = emptyList()
 )
 
 data class PrivateJoinRequest(
@@ -206,6 +211,23 @@ data class PrivateHistory(
 )
 
 data class PrivateAuthResult(val user: PrivateUser, val token: String)
+
+data class PrivateDevice(
+    val deviceId: String = "",
+    val name: String = "",
+    val platform: String = "",
+    val publicKey: String = "",
+    val createdAt: Long = 0,
+    val lastSeenAt: Long = 0,
+    val current: Boolean = false
+)
+
+data class PrivateDeviceRegistration(
+    val token: String = "",
+    val device: PrivateDevice = PrivateDevice()
+)
+
+data class PrivateDeviceList(val devices: List<PrivateDevice> = emptyList())
 
 /** Server-side encrypted E2EE identity vault. The server can store but never decrypt it. */
 data class E2eeVault(val vault: String? = null, val revision: Long = 0, val updatedAt: Long = 0)
@@ -285,10 +307,15 @@ class PrivateApiClient @JvmOverloads constructor(
     private var keyUploaded: Boolean = false
 
     @Volatile
+    private var registeredUid: Long = 0L
+
+    @Volatile
     private var socketGeneration: Long = 0L
 
     companion object {
         private val JSON = "application/json; charset=utf-8".toMediaType()
+        @Volatile
+        private var deviceRegisteredUid: Long = 0L
 
         private val SHARED_HTTP: OkHttpClient by lazy(LazyThreadSafetyMode.SYNCHRONIZED) { defaultHttp() }
 
@@ -338,18 +365,13 @@ class PrivateApiClient @JvmOverloads constructor(
      */
     fun changePassword(uid: Long, oldPassword: String, newPassword: String): PrivateAuthResult {
         if (uid <= 0L) throw IOException("not logged in")
-        // Make sure this account already has a vault (or migrate the local/legacy identity),
-        // and make local state match the server's canonical vault before building the new blob.
-        prepareE2eeAfterAuth(uid, oldPassword)
-        val canonical = getE2eeVault().vault ?: throw IOException("E2EE vault was not created")
-        val newBlob = MygramE2ee.buildIdentityBackup(uid, newPassword)
+        ensureKeyUploaded()
         val result = call(
             "POST", "/auth/change-password",
-            mapOf("oldPassword" to oldPassword, "newPassword" to newPassword, "vault" to newBlob),
+            mapOf("oldPassword" to oldPassword, "newPassword" to newPassword),
             PrivateAuthResult::class.java
         )
         token = result.token
-        MygramE2ee.markBackupSynced(uid)
         return result
     }
 
@@ -419,6 +441,14 @@ class PrivateApiClient @JvmOverloads constructor(
 
     fun getChatDetail(chatId: Long): PrivateChatDetail =
         call("GET", "/chats/$chatId", null, PrivateChatDetail::class.java)
+
+    fun listDevices(): List<PrivateDevice> =
+        call("GET", "/devices", null, PrivateDeviceList::class.java).devices
+
+    fun revokeDevice(deviceId: String) {
+        if (deviceId.isBlank()) throw IOException("missing device id")
+        call("DELETE", "/devices/" + URLEncoder.encode(deviceId, "UTF-8"), null, JsonObject::class.java)
+    }
 
     fun updateChat(chatId: Long, title: String? = null, about: String? = null, username: String? = null): PrivateChat {
         val body = mutableMapOf<String, Any>()
@@ -686,126 +716,109 @@ class PrivateApiClient @JvmOverloads constructor(
     }
 
     // ---------- end-to-end encryption helpers ----------
-    private fun uploadKey(pub: String) {
-        if (pub.isEmpty()) return
-        call("PUT", "/keys", mapOf("publicKey" to pub), JsonObject::class.java)
+    private fun registerDevice(uid: Long, replaceIfRevoked: Boolean = false): PrivateDeviceRegistration {
+        var identity = MygramE2ee.identityForUid(uid)
+            ?: throw IOException("missing local device identity")
+        fun bodyFor(deviceId: String, publicKey: String): Map<String, Any> {
+            val model = (Build.MODEL ?: "Android").trim().take(60).ifEmpty { "Android" }
+            return mapOf(
+                "deviceId" to deviceId,
+                "name" to model,
+                "platform" to "android",
+                "publicKey" to publicKey
+            )
+        }
+        val result: PrivateDeviceRegistration
+        try {
+            result = call("POST", "/devices", bodyFor(identity.deviceId, identity.publicKey), PrivateDeviceRegistration::class.java)
+        } catch (e: PrivateApiException) {
+            if (!replaceIfRevoked || e.code != "device_revoked") throw e
+            // The user explicitly signed in again on a previously revoked device.
+            // Remove the dead installation key and enroll a fresh one.
+            MygramE2ee.clearDeviceIdentity(uid)
+            identity = MygramE2ee.createLocalIdentity(uid)
+                ?: throw IOException("Unable to create this device's E2EE identity key")
+            val retry = call("POST", "/devices", bodyFor(identity.deviceId, identity.publicKey), PrivateDeviceRegistration::class.java)
+            if (retry.token.isNullOrEmpty()) throw IOException("Mygram server returned an empty device session")
+            token = retry.token
+            keyUploaded = true
+            registeredUid = uid
+            deviceRegisteredUid = uid
+            return retry
+        }
+        if (result.token.isNullOrEmpty()) throw IOException("Mygram server returned an empty device session")
+        token = result.token
         keyUploaded = true
+        registeredUid = uid
+        deviceRegisteredUid = uid
+        return result
     }
 
+    /**
+     * Registers this installation's device key lazily for sessions that were created by an
+     * older client without a device-bound token. New login/registration calls the explicit
+     * prepareE2eeAfterAuth path instead.
+     */
     private fun ensureKeyUploaded() {
-        if (keyUploaded) return
+        val uid = MygramE2ee.currentUid()
+        if (uid <= 0L) return
+        if (keyUploaded || registeredUid == uid || deviceRegisteredUid == uid) {
+            keyUploaded = true
+            return
+        }
         try {
-            uploadKey(MygramE2ee.publicKey())
+            if (MygramE2ee.identityForUid(uid) == null) {
+                MygramE2ee.createLocalIdentity(uid)
+                    ?: throw IOException("Unable to create this device's E2EE identity key")
+            }
+            val oldToken = token
+            val result = registerDevice(uid)
+            val ctx = ApplicationLoader.applicationContext
+            if (ctx != null && oldToken != null && oldToken == PrivateSession.token(ctx)
+                && root == PrivateSession.baseUrl(ctx)
+            ) {
+                val currentUser = PrivateSession.user(ctx)
+                if (currentUser != null && currentUser.id == uid) {
+                    PrivateSession.saveAuth(ctx, root, PrivateAuthResult(currentUser, result.token))
+                }
+            }
+            FileLog.d("MygramE2ee: registered device identity for uid=" + uid)
         } catch (e: Exception) {
-            FileLog.e("MygramE2ee key upload failed: " + e.message)
+            FileLog.e("MygramE2ee device registration failed: " + e.message)
         }
     }
 
     /**
-     * After login/register, restore the password-encrypted device identity backup if this is a
-     * fresh install, otherwise back up the existing local identity, then upload the public key.
-     * Must be called on a background thread before the authenticated UI starts fetching messages.
+     * After login/register, make sure this installation has its own device key and enroll it
+     * with the server. Returns the device-bound auth result that the caller must persist.
+     * Must be called on a background thread before the authenticated UI starts fetching data.
      */
-    fun prepareE2eeAfterAuth(uid: Long, password: String) {
-        if (uid <= 0L || password.isNullOrEmpty()) {
-            throw IOException("Mygram account credentials are missing")
-        }
-        val remote = getE2eeVault()
-        val remoteBlob = remote.vault
-        if (!remoteBlob.isNullOrBlank()) {
-            // A vault exists: it is the single source of truth. Restore it before any UI loads
-            // messages. Failure aborts login instead of silently generating another identity.
-            try {
-                if (!MygramE2ee.restoreIdentityFromBackup(uid, password, remoteBlob)) {
-                    throw IOException("E2EE vault is empty")
-                }
-            } catch (e: Exception) {
-                throw IOException("Unable to decrypt this account's E2EE vault with the login password", e)
-            }
-            FileLog.d("MygramE2ee: restored identity from encrypted vault for uid=" + uid)
-        } else {
-            var hasLocal = MygramE2ee.hasLocalIdentity(uid)
-            // One-time migration from legacy cloud storage. Those old backups were written by
-            // older clients; after the vault is created they are removed from the server.
-            if (!hasLocal) {
-                val backup = cloudGet(MygramE2ee.BACKUP_CLOUD_KEY)
-                if (!backup.isNullOrBlank()) {
-                    try {
-                        if (!MygramE2ee.restoreIdentityFromBackup(uid, password, backup)) {
-                            throw IOException("legacy backup is empty")
-                        }
-                    } catch (e: Exception) {
-                        throw IOException("Unable to restore this account's previous encrypted backup", e)
-                    }
-                    hasLocal = true
-                    FileLog.d("MygramE2ee: restored legacy password backup for uid=" + uid)
-                }
-            }
-            if (!hasLocal) {
-                val auto = cloudGet(MygramE2ee.AUTO_BACKUP_CLOUD_KEY)
-                if (!auto.isNullOrBlank()) {
-                    try {
-                        if (!MygramE2ee.restoreIdentityFromAutoBackup(uid, auto)) {
-                            throw IOException("legacy automatic backup is empty")
-                        }
-                    } catch (e: Exception) {
-                        throw IOException("Unable to restore this account's previous automatic backup", e)
-                    }
-                    hasLocal = true
-                    FileLog.d("MygramE2ee: restored legacy automatic backup for uid=" + uid)
-                }
-            }
-            if (!hasLocal) {
-                if (MygramE2ee.createLocalIdentity(uid) == null) {
-                    throw IOException("Unable to create this device's E2EE identity key")
-                }
-            }
-            val blob = MygramE2ee.buildIdentityBackup(uid, password)
-            try {
-                putE2eeVault(blob)
-            } catch (e: PrivateApiException) {
-                if (e.status != 409) throw e
-                // Another device created the account vault concurrently. Its encrypted identity
-                // wins; adopt it so every device uses the same canonical key.
-                val canonical = getE2eeVault().vault
-                if (canonical.isNullOrBlank()) throw IOException("E2EE vault conflict could not be resolved")
-                try {
-                    if (!MygramE2ee.restoreIdentityFromBackup(uid, password, canonical)) {
-                        throw IOException("canonical E2EE vault is empty")
-                    }
-                } catch (e2: Exception) {
-                    throw IOException("Unable to decrypt the account's E2EE vault with the login password", e2)
-                }
-                FileLog.d("MygramE2ee: adopted existing encrypted vault for uid=" + uid)
-            }
-            // The vault is now authoritative. Best-effort cleanup of passwordless legacy copies.
-            try { cloudDelete(MygramE2ee.AUTO_BACKUP_CLOUD_KEY) } catch (e: Exception) {
-                FileLog.e("MygramE2ee legacy auto backup cleanup failed: " + e.message)
-            }
-            try { cloudDelete(MygramE2ee.BACKUP_CLOUD_KEY) } catch (e: Exception) {
-                FileLog.e("MygramE2ee legacy backup cleanup failed: " + e.message)
+    @Suppress("UNUSED_PARAMETER")
+    fun prepareE2eeAfterAuth(uid: Long, password: String): PrivateAuthResult {
+        if (uid <= 0L) throw IOException("Mygram account credentials are missing")
+        if (MygramE2ee.identityForUid(uid) == null) {
+            if (MygramE2ee.createLocalIdentity(uid) == null) {
+                throw IOException("Unable to create this device's E2EE identity key")
             }
         }
-        val pub = MygramE2ee.publicKeyForUid(uid)
-        if (pub.isEmpty()) throw IOException("Unable to load this device's E2EE public key")
-        uploadKey(pub)
-        MygramE2ee.markBackupSynced(uid)
+        val registration = registerDevice(uid, true)
+        val user = call("GET", "/users/me", null, PrivateUser::class.java)
+        return PrivateAuthResult(user, registration.token)
     }
 
     private fun encryptForChat(chatId: Long, text: String, mediaKey: String?, videoMediaKey: String? = null): String {
         val uid = MygramE2ee.currentUid()
         if (uid <= 0L) throw IOException("not logged in")
-        val recipients = HashMap<Long, String>()
+        val recipients = LinkedHashSet<String>()
         val myPub = MygramE2ee.publicKey()
-        if (myPub.isNotEmpty()) recipients[uid] = myPub
-        try {
-            val detail = getChatDetail(chatId)
-            for (member in detail.members) {
-                val u = member.user
-                if (u.id > 0L && !u.publicKey.isNullOrEmpty()) recipients[u.id] = u.publicKey
-            }
+        if (myPub.isNotEmpty()) recipients.add(myPub)
+        val detail = try {
+            getChatDetail(chatId)
         } catch (e: Exception) {
-            FileLog.e("MygramE2ee keyring fetch failed chat=" + chatId + ": " + e.message)
+            throw IOException("无法获取聊天设备密钥，请检查网络后重试", e)
+        }
+        for (key in detail.keyring) {
+            if (!key.isNullOrBlank()) recipients.add(key)
         }
         val payload = JsonObject()
         payload.addProperty("v", 1)
@@ -855,8 +868,11 @@ class PrivateApiClient @JvmOverloads constructor(
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
                 if (!finishSocket(generation)) return
-                val mapped = if (code == 4001 || reason == "password_changed") "password_changed"
-                    else reason.ifEmpty { "closed($code)" }
+                val mapped = when {
+                    code == 4001 || reason == "password_changed" -> "password_changed"
+                    code == 4002 || reason == "device_revoked" -> "device_revoked"
+                    else -> reason.ifEmpty { "closed($code)" }
+                }
                 onClosed(mapped)
             }
 

@@ -134,6 +134,19 @@ pub fn init_db(conn: &Connection) -> rusqlite::Result<()> {
             updated_at INTEGER NOT NULL
         );
 
+        CREATE TABLE IF NOT EXISTS e2ee_devices (
+            user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            device_id TEXT NOT NULL,
+            name TEXT NOT NULL DEFAULT '',
+            platform TEXT NOT NULL DEFAULT '',
+            public_key TEXT NOT NULL,
+            created_at INTEGER NOT NULL,
+            last_seen_at INTEGER NOT NULL,
+            revoked_at INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY(user_id, device_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_e2ee_devices_user ON e2ee_devices(user_id, revoked_at);
+
         CREATE TABLE IF NOT EXISTS audit_logs (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             actor_id INTEGER,

@@ -195,7 +195,8 @@ public final class MygramRealtime {
             reconnectAttempts = 0;
         }
         FileLog.d("MygramRealtime ws closed: " + (reason == null ? "unknown" : reason));
-        boolean authRevoked = "password_changed".equals(reason) || "unauthorized".equals(reason);
+        boolean authRevoked = "password_changed".equals(reason) || "unauthorized".equals(reason)
+                || "device_revoked".equals(reason);
         if (authRevoked && !MygramRequestRouter.isPasswordChangePending()) {
             if (MygramRequestRouter.expireSessionIfTokenMatches(account, token)) {
                 stopped = true;
@@ -282,6 +283,25 @@ public final class MygramRealtime {
                         stopped = true;
                     }
                     break;
+                case "device.revoked": {
+                    // Normally the server closes this socket with 4002. The very first
+                    // upgraded connection can still carry a legacy token, so it receives
+                    // the event without being closed server-side. Match the device id
+                    // locally and expire the current session explicitly.
+                    String revokedDeviceId = data.has("deviceId") && !data.get("deviceId").isJsonNull()
+                            ? data.get("deviceId").getAsString() : "";
+                    MygramE2ee.Identity localIdentity = MygramE2ee.identity();
+                    if (!revokedDeviceId.isEmpty() && localIdentity != null
+                            && revokedDeviceId.equals(localIdentity.deviceId)) {
+                        Context context = ApplicationLoader.applicationContext;
+                        String currentToken = context == null ? null : PrivateSession.INSTANCE.token(context);
+                        if (currentToken != null && !currentToken.isEmpty()
+                                && MygramRequestRouter.expireSessionIfTokenMatches(account, currentToken)) {
+                            stopped = true;
+                        }
+                    }
+                    break;
+                }
                 case "hello":
                     reconnectAttempts = 0;
                     break;
@@ -882,6 +902,18 @@ public final class MygramRealtime {
     }
 
     private void reloadDialogs() {
+        // A difference reset can remove every dialog on the server. Do not rely on
+        // loadDialogs() to hit getDialogs(offset_id=0): Telegram persists dialog
+        // paging offsets and may skip the request that normally prunes stale rows.
+        Utilities.globalQueue.postRunnable(() -> {
+            if (!stopped) {
+                try {
+                    MygramRequestRouter.cleanupStaleDialogs(account, client.listChats());
+                } catch (Throwable t) {
+                    FileLog.e("MygramRealtime stale dialog cleanup failed: " + t);
+                }
+            }
+        });
         mainHandler.post(() -> {
             if (stopped) {
                 return;

@@ -18,6 +18,10 @@ pub struct AuthUser {
     pub display_name: String,
     pub is_admin: bool,
     pub is_super_admin: bool,
+    /// Set for tokens issued to a registered E2EE device. Legacy account-wide
+    /// tokens (issued by login/register before device registration) have no
+    /// device and remain valid for the auth/device-registration endpoints.
+    pub device_id: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -28,13 +32,30 @@ struct Claims {
     /// Password generation. Tokens issued before this field existed have version 0.
     #[serde(default)]
     ver: i64,
+    /// Device id for device-bound tokens. Older clients omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    did: Option<String>,
 }
 
 const TOKEN_TTL_MS: i64 = 3650 * 24 * 3600 * 1000;
 
 pub fn issue_token(secret: &str, user_id: i64, auth_version: i64) -> String {
+    issue_token_for_device(secret, user_id, auth_version, None)
+}
+
+pub fn issue_device_token(secret: &str, user_id: i64, auth_version: i64, device_id: &str) -> String {
+    issue_token_for_device(secret, user_id, auth_version, Some(device_id))
+}
+
+fn issue_token_for_device(secret: &str, user_id: i64, auth_version: i64, did: Option<&str>) -> String {
     let now = now_ms();
-    let claims = Claims { sub: user_id, iat: now, exp: now + TOKEN_TTL_MS, ver: auth_version };
+    let claims = Claims {
+        sub: user_id,
+        iat: now,
+        exp: now + TOKEN_TTL_MS,
+        ver: auth_version,
+        did: did.map(str::to_string),
+    };
     let payload = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&claims).unwrap_or_default());
     let mut mac = HmacSha256::new_from_slice(secret.as_bytes()).expect("hmac key");
     mac.update(payload.as_bytes());
@@ -42,7 +63,7 @@ pub fn issue_token(secret: &str, user_id: i64, auth_version: i64) -> String {
     format!("{payload}.{sig}")
 }
 
-pub fn verify_token(secret: &str, token: &str) -> Option<(i64, i64)> {
+pub fn verify_token(secret: &str, token: &str) -> Option<(i64, i64, Option<String>)> {
     let (payload, sig) = token.split_once('.')?;
     let sig_bytes = URL_SAFE_NO_PAD.decode(sig).ok()?;
     let mut mac = HmacSha256::new_from_slice(secret.as_bytes()).ok()?;
@@ -52,7 +73,7 @@ pub fn verify_token(secret: &str, token: &str) -> Option<(i64, i64)> {
     let claims: Claims = serde_json::from_slice(&raw).ok()?;
     // Self-hosted Mygram: tokens are long-lived; keep tokens issued before the TTL extension valid too.
     let _ = claims.exp;
-    Some((claims.sub, claims.ver))
+    Some((claims.sub, claims.ver, claims.did))
 }
 
 pub fn load_auth_user(conn: &Connection, user_id: i64) -> ApiResult<AuthUser> {
@@ -66,6 +87,7 @@ pub fn load_auth_user(conn: &Connection, user_id: i64) -> ApiResult<AuthUser> {
                 display_name: r.get(2)?,
                 is_admin: r.get::<_, i64>(3)? != 0,
                 is_super_admin: r.get::<_, i64>(4)? != 0,
+                device_id: None,
             })
         },
     )
@@ -74,7 +96,7 @@ pub fn load_auth_user(conn: &Connection, user_id: i64) -> ApiResult<AuthUser> {
 }
 
 pub fn auth_from_token(token: &str, conn: &Connection, secret: &str) -> ApiResult<AuthUser> {
-    let (uid, ver) = verify_token(secret, token).ok_or_else(|| ApiError::unauthorized("invalid or expired token"))?;
+    let (uid, ver, did) = verify_token(secret, token).ok_or_else(|| ApiError::unauthorized("invalid or expired token"))?;
     let stored: Option<(i64, i64)> = conn
         .query_row("SELECT is_banned, auth_version FROM users WHERE id = ?1", params![uid], |r| Ok((r.get(0)?, r.get(1)?)))
         .optional()?;
@@ -87,7 +109,21 @@ pub fn auth_from_token(token: &str, conn: &Connection, secret: &str) -> ApiResul
     if ver != current_ver {
         return Err(ApiError::password_changed("password changed; please sign in again"));
     }
-    load_auth_user(conn, uid)
+    if let Some(ref device_id) = did {
+        let active: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM e2ee_devices WHERE user_id = ?1 AND device_id = ?2 AND revoked_at = 0",
+                params![uid, device_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if active.is_none() {
+            return Err(ApiError::device_revoked("this device has been removed; please sign in again"));
+        }
+    }
+    let mut user = load_auth_user(conn, uid)?;
+    user.device_id = did;
+    Ok(user)
 }
 
 pub fn auth_from_headers(headers: &HeaderMap, conn: &Connection, secret: &str) -> ApiResult<AuthUser> {

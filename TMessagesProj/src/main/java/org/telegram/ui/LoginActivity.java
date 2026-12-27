@@ -1761,20 +1761,20 @@ public class LoginActivity extends BaseFragment implements NotificationCenter.No
                 } else {
                     result = client.login(view.getLoginIdentifier(), password);
                 }
-                client.prepareE2eeAfterAuth(result.getUser().getId(), password);
+                tw.nekomimi.privatechat.net.PrivateAuthResult boundResult = client.prepareE2eeAfterAuth(result.getUser().getId(), password);
                 AndroidUtilities.runOnUIThread(() -> {
-                    tw.nekomimi.privatechat.PrivateSession.INSTANCE.saveAuth(ApplicationLoader.applicationContext, serverUrl, result);
+                    tw.nekomimi.privatechat.PrivateSession.INSTANCE.saveAuth(ApplicationLoader.applicationContext, serverUrl, boundResult);
                     view.setBusy(false);
                     showEditDoneProgress(false, true);
                     TLRPC.TL_user user = new TLRPC.TL_user();
-                    user.id = result.getUser().getId();
+                    user.id = boundResult.getUser().getId();
                     user.self = true;
-                    user.first_name = result.getUser().getDisplayName();
+                    user.first_name = boundResult.getUser().getDisplayName();
                     user.last_name = "";
-                    user.username = result.getUser().getUsername();
-                    user.phone = result.getUser().getPhone() == null ? "" : result.getUser().getPhone();
-                    if (result.getUser().getAvatarMediaId() != null && result.getUser().getAvatarMediaId() > 0) {
-                        user.photo = tw.nekomimi.privatechat.MygramRequestRouter.avatarProfilePhoto(result.getUser().getAvatarMediaId());
+                    user.username = boundResult.getUser().getUsername();
+                    user.phone = boundResult.getUser().getPhone() == null ? "" : boundResult.getUser().getPhone();
+                    if (boundResult.getUser().getAvatarMediaId() != null && boundResult.getUser().getAvatarMediaId() > 0) {
+                        user.photo = tw.nekomimi.privatechat.MygramRequestRouter.avatarProfilePhoto(boundResult.getUser().getAvatarMediaId());
                     } else {
                         user.photo = new TLRPC.TL_userProfilePhotoEmpty();
                     }

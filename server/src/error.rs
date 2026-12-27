@@ -17,6 +17,7 @@ impl ApiError {
     pub fn bad_request(m: impl Into<String>) -> Self { Self::new(StatusCode::BAD_REQUEST, "bad_request", m) }
     pub fn unauthorized(m: impl Into<String>) -> Self { Self::new(StatusCode::UNAUTHORIZED, "unauthorized", m) }
     pub fn password_changed(m: impl Into<String>) -> Self { Self::new(StatusCode::UNAUTHORIZED, "password_changed", m) }
+    pub fn device_revoked(m: impl Into<String>) -> Self { Self::new(StatusCode::UNAUTHORIZED, "device_revoked", m) }
     pub fn forbidden(m: impl Into<String>) -> Self { Self::new(StatusCode::FORBIDDEN, "forbidden", m) }
     pub fn not_found(m: impl Into<String>) -> Self { Self::new(StatusCode::NOT_FOUND, "not_found", m) }
     pub fn conflict(m: impl Into<String>) -> Self { Self::new(StatusCode::CONFLICT, "conflict", m) }

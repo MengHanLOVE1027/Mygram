@@ -43,7 +43,7 @@ pub async fn ws_handler(
     };
     let rx = state.tx.subscribe();
     crate::log::info("WS", format!("connected user_id={}", auth.id));
-    ws.on_upgrade(move |socket| handle_socket(socket, state, auth.id, rx))
+    ws.on_upgrade(move |socket| handle_socket(socket, state, auth.id, auth.device_id, rx))
 }
 
 async fn send_json(socket: &mut WebSocket, v: Value) -> bool {
@@ -72,6 +72,7 @@ async fn handle_socket(
     mut socket: WebSocket,
     state: AppState,
     uid: i64,
+    device_id: Option<String>,
     mut rx: tokio::sync::broadcast::Receiver<crate::Event>,
 ) {
     {
@@ -108,14 +109,26 @@ async fn handle_socket(
                 match ev {
                     Ok(ev) => {
                         if ev.to.contains(&uid) {
-                            let revoked = serde_json::from_str::<Value>(&ev.payload).ok()
-                                .map(|v| v.get("type").and_then(Value::as_str) == Some("session.revoked"))
-                                .unwrap_or(false);
+                            let event = serde_json::from_str::<Value>(&ev.payload).ok();
+                            let typ = event.as_ref().and_then(|v| v.get("type")).and_then(Value::as_str).unwrap_or("");
+                            let revoked = typ == "session.revoked";
+                            let this_device_revoked = typ == "device.revoked"
+                                && event.as_ref().and_then(|v| v.pointer("/data/deviceId")).and_then(Value::as_str)
+                                    == device_id.as_deref()
+                                && device_id.is_some();
                             if revoked {
                                 let _ = socket.send(Message::Text(ev.payload.into())).await;
                                 let _ = socket.send(Message::Close(Some(CloseFrame {
                                     code: 4001,
                                     reason: "password_changed".into(),
+                                }))).await;
+                                break;
+                            }
+                            if this_device_revoked {
+                                let _ = socket.send(Message::Text(ev.payload.into())).await;
+                                let _ = socket.send(Message::Close(Some(CloseFrame {
+                                    code: 4002,
+                                    reason: "device_revoked".into(),
                                 }))).await;
                                 break;
                             }

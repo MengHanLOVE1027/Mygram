@@ -45,7 +45,7 @@ impl AppState {
         let typ = payload.get("type").and_then(Value::as_str).unwrap_or("");
         // Ephemeral signals are only meaningful while a socket is connected.
         // Everything else goes through the per-user PTS log so it can be replayed.
-        if matches!(typ, "presence" | "typing" | "hello" | "pong" | "error" | "session.revoked") {
+        if matches!(typ, "presence" | "typing" | "hello" | "pong" | "error" | "session.revoked" | "device.revoked") {
             let _ = self.tx.send(Event { to, payload: payload.to_string() });
             return;
         }
@@ -225,6 +225,8 @@ async fn main() {
         .route("/auth/login", post(handlers::login))
         .route("/auth/change-password", post(handlers::change_password))
         .route("/e2ee/vault", get(handlers::get_e2ee_vault).put(handlers::put_e2ee_vault))
+        .route("/devices", get(handlers::list_devices).post(handlers::register_device))
+        .route("/devices/{device_id}", delete(handlers::revoke_device))
         .route("/keys", put(handlers::put_public_key))
         .route("/users/me", get(handlers::get_me).patch(handlers::update_me))
         .route("/users/search", get(handlers::search_users))

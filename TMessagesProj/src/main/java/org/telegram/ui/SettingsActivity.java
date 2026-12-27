@@ -845,6 +845,7 @@ public class SettingsActivity extends BaseFragment implements NotificationCenter
         }
         items.add(SettingCell.Factory.of(28, 0xFF3BAA6E, 0xFF238A56, R.drawable.menu_feature_code, getString(R.string.MygramCheckUpdate), getString(R.string.MygramCheckUpdateInfo)));
         items.add(SettingCell.Factory.of(30, 0xFF3B82F6, 0xFF2563EB, R.drawable.menu_feature_code, getString(R.string.MygramChangePassword), getString(R.string.MygramChangePasswordInfo)));
+        items.add(SettingCell.Factory.of(31, 0xFF3B82F6, 0xFF2563EB, R.drawable.menu_feature_code, tw.nekomimi.privatechat.MygramStrings.pick("已登录设备", "Active devices"), tw.nekomimi.privatechat.MygramStrings.pick("管理使用当前账号的设备", "Manage devices signed in to this account")));
         items.add(UItem.asShadow(null));
 
         items.add(UItem.asHeader(getString(R.string.SettingsHelp)));
@@ -995,6 +996,9 @@ public class SettingsActivity extends BaseFragment implements NotificationCenter
                 break;
             case 30:
                 presentFragment(new tw.nekomimi.privatechat.MygramChangePasswordFragment());
+                break;
+            case 31:
+                presentFragment(new tw.nekomimi.privatechat.MygramDevicesFragment());
                 break;
             case 29:
                 presentSettingFragment(new MygramAdminSettingsActivity());

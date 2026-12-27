@@ -71,6 +71,9 @@ public final class MygramRequestRouter {
     private static final ConcurrentHashMap<String, Long> RECENT_SENDS = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<Long, ConcurrentHashMap<Integer, byte[]>> UPLOAD_PARTS = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<Long, byte[]> MEDIA_BYTES = new ConcurrentHashMap<>();
+    // Media keys are immutable per media id. Remember an unreadable key so image
+    // loaders do not re-download every chunk of a large legacy attachment forever.
+    private static final ConcurrentHashMap<Long, String> MEDIA_FAILED_KEYS = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<Long, Long> LIVE_VIDEO_IDS = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<Long, String> UPLOADED_TYPES = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<Long, Object> MEDIA_LOCKS = new ConcurrentHashMap<>();
@@ -1978,7 +1981,7 @@ public final class MygramRequestRouter {
     }
 
     /** Removes local dialogs that no longer exist on the Mygram server (e.g. old peer ids from another account). */
-    private static void cleanupStaleDialogs(int account, List<PrivateChat> all) {
+    static void cleanupStaleDialogs(int account, List<PrivateChat> all) {
         try {
             HashSet<Long> valid = new HashSet<>();
             for (PrivateChat c : all) valid.add(dialogId(c));
@@ -3940,7 +3943,23 @@ public final class MygramRequestRouter {
             synchronized (lock) {
                 data = MEDIA_BYTES.get(mediaId);
                 if (data == null) {
-                    data = client.downloadMediaById(mediaId);
+                    String mediaKey = MygramE2ee.getMediaKey(mediaId);
+                    String failedKey = MEDIA_FAILED_KEYS.get(mediaId);
+                    if (failedKey != null && failedKey.equals(mediaKey)) {
+                        throw new PrivateApiException(422, MygramStrings.pick(
+                                "这张媒体由旧加密密钥保护，当前设备没有对应密钥，无法解密。请让发送者重新发送。",
+                                "This attachment was encrypted with an old key that this device no longer has. Ask the sender to resend it."));
+                    }
+                    try {
+                        data = client.downloadMediaById(mediaId);
+                        MEDIA_FAILED_KEYS.remove(mediaId);
+                    } catch (Exception e) {
+                        String message = e.getMessage();
+                        if (message != null && (message.contains("缺少密钥") || message.contains("媒体解密失败"))) {
+                            MEDIA_FAILED_KEYS.put(mediaId, mediaKey);
+                        }
+                        throw e;
+                    }
                     FileLog.d("MygramRouter getFile downloaded mediaId=" + mediaId + " bytes=" + data.length);
                     if (MEDIA_BYTES.size() > 40) MEDIA_BYTES.clear();
                     MEDIA_BYTES.put(mediaId, data);
