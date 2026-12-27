@@ -5,7 +5,7 @@
 ## 分支与发布流程
 
 - 日常开发以 `dev` 为集成分支；`main` 只通过受控的 `dev → main` PR 更新，不直接向 `main` 推送功能改动。
-- 推送到 `dev` 后，`Beta Release (dev)` 会构建并发布 Beta，`Dev → Main PR` 会自动创建或更新合并 PR。
+- 推送到 `dev` 后，`Beta Release (dev)` 会构建并发布 Beta；成功发布后，`Dev → Main PR` 会按本次构建的 Beta 标签自动创建或更新合并 PR。
 - 合并 PR 由仓库所有者在审核通过后添加 `approved` 标签触发；工作流会自动合并到 `main` 并触发正式发布。贡献者不要自行添加该标签。
 - 发布标签、版本号和 Release 由 CI 统一生成，不在普通改动中手动创建、移动或复用 `v*-beta.N`、`v*-release.N` 标签。
 

@@ -29,6 +29,10 @@ on:
         required: false
         type: boolean
         default: false
+    outputs:
+      tag:
+        description: Release tag produced by this build
+        value: ${{ jobs.build.outputs.tag }}
 
 permissions:
   contents: write
@@ -37,6 +41,8 @@ jobs:
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 350
+    outputs:
+      tag: ${{ steps.package.outputs.tag }}
     env:
       CCACHE_COMPILERCHECK: "%compiler% -dumpmachine; %compiler% -dumpversion"
       CCACHE_HARDLINK: "true"

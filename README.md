@@ -150,8 +150,8 @@ Mygram 是一个基于 **Nekogram（Telegram Android 分支）** 改造的自托
 
 | 分支 / 事件 | 工作流 | 构建类型 | 产物与发布 |
 | --- | --- | --- | --- |
-| `dev` push | `Beta Release (dev)` | `assembleDebug`（包名 `.beta`） | 每次推送都构建并发布 Beta Pre-release，Tag 为 `v<基准版本>-beta.N`，资产为 `Mygram-<基准版本>-beta.N-arm64-v8a.apk` 与 `.sha256` |
-| `dev` push | `Dev → Main PR` | - | 自动创建或更新 `dev → main` PR，汇总 `main...dev` 提交、贡献者与已构建 Beta 列表 |
+| `dev` push | `Beta Release (dev)` | `assembleDebug`（包名 `.beta`） | 每次推送都构建并发布 Beta Pre-release，Tag 为 `v<基准版本>-beta.N`，资产为 `Mygram-<基准版本>-beta.N-arm64-v8a.apk` 与 `.sha256`；成功发布后自动更新 `Dev → Main PR` |
+| `dev` push | `Dev → Main PR` | - | 仅由 `Beta Release (dev)` 成功发布后触发（或手动触发），按本次构建的 Beta 标签创建或更新 `dev → main` PR，汇总 `main...dev` 提交、贡献者与已构建 Beta 列表 |
 | PR 添加 `approved` 标签（仓库所有者） | `Approve & Merge Dev PR` | - | 自动将 PR 合并到 `main`，并触发 Release 工作流 |
 | PR 合并到 `main` / 手动触发 | `Release (main)` | `assembleRelease` | 发布正式 Release，Tag 为 `v<基准版本>-release.N`，资产为 `Mygram-<基准版本>-release.N-arm64-v8a.apk` 与 `.sha256` |
 | 手动触发 | `Beta Release (dev)` / `Release (main)` | 同上 | 在 Actions 页面 `Run workflow` 手动构建并发布 |

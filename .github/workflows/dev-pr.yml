@@ -1,29 +1,38 @@
 name: Dev → Main PR
 
 on:
-  push:
-    branches: [dev]
-  workflow_run:
-    workflows: ["Beta Release (dev)"]
-    types: [completed]
   workflow_dispatch:
+    inputs:
+      beta_tag:
+        description: 写入 PR 的 Beta 标签（留空使用当前最新 Beta）
+        required: false
+        type: string
+        default: ''
+  workflow_call:
+    inputs:
+      beta_tag:
+        description: 刚完成构建的 Beta 标签
+        required: false
+        type: string
+        default: ''
 
 permissions:
   contents: read
   pull-requests: write
 
+concurrency:
+  group: dev-main-pr
+  cancel-in-progress: true
+
 jobs:
   create-pr:
     name: Create or update PR to main
-    if: >-
-      github.event_name != 'workflow_run' ||
-      (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_branch == 'dev')
     runs-on: ubuntu-latest
     steps:
       - name: Checkout dev
         uses: actions/checkout@v7
         with:
-          ref: dev
+          ref: ${{ inputs.beta_tag || 'dev' }}
           fetch-depth: 0
 
       - name: Get version
@@ -63,9 +72,16 @@ jobs:
           fi
 
           BETA_TAGS="$(git tag --list "v${BASE_VERSION}-beta.*" | sort -V | sed 's/^/- /' || true)"
-          LATEST_BETA="$(git tag --list "v${BASE_VERSION}-beta.*" | sort -V | tail -n1 || true)"
+          LATEST_BETA="${{ inputs.beta_tag }}"
+          if [ -z "${LATEST_BETA}" ]; then
+            LATEST_BETA="$(git tag --list "v${BASE_VERSION}-beta.*" | sort -V | tail -n1 || true)"
+          fi
           if [ -z "${LATEST_BETA}" ]; then
             LATEST_BETA="v${BASE_VERSION}-beta.1"
+          fi
+          if ! git merge-base --is-ancestor "${LATEST_BETA}" HEAD 2>/dev/null; then
+            echo "Beta tag ${LATEST_BETA} is not an ancestor of the checked out commit"
+            exit 1
           fi
           MAX_RELEASE_N="$(git tag --list "v${BASE_VERSION}-release.*" | awk -F. '{print $NF}' | grep -E '^[0-9]+$' | sort -n | tail -n1 || true)"
           NEXT_RELEASE_TAG="v${BASE_VERSION}-release.$(( ${MAX_RELEASE_N:-0} + 1 ))"
