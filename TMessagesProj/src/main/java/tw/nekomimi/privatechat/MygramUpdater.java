@@ -6,13 +6,16 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageInfo;
+import android.graphics.Color;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.provider.Settings;
+import android.text.method.LinkMovementMethod;
 import android.util.TypedValue;
+import android.view.View;
 import android.view.ViewGroup;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
@@ -26,13 +29,23 @@ import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 
+import io.noties.markwon.AbstractMarkwonPlugin;
+import io.noties.markwon.Markwon;
+import io.noties.markwon.MarkwonConfiguration;
+import io.noties.markwon.core.MarkwonTheme;
+import io.noties.markwon.ext.strikethrough.StrikethroughPlugin;
+import io.noties.markwon.ext.tables.TablePlugin;
+import io.noties.markwon.html.HtmlPlugin;
+
 import org.telegram.messenger.AndroidUtilities;
 import org.telegram.messenger.ApplicationLoader;
 import org.telegram.messenger.BuildConfig;
 import org.telegram.messenger.FileLog;
 import org.telegram.messenger.LocaleController;
 import org.telegram.messenger.R;
+import org.telegram.messenger.browser.Browser;
 import org.telegram.ui.ActionBar.AlertDialog;
+import org.telegram.ui.ActionBar.Theme;
 
 import java.io.File;
 import java.io.FileInputStream;
@@ -47,6 +60,8 @@ import java.util.Calendar;
 import java.util.Date;
 import java.util.Locale;
 import java.util.concurrent.TimeUnit;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 import okhttp3.OkHttpClient;
 import okhttp3.Request;
@@ -61,6 +76,8 @@ public final class MygramUpdater {
     private static final String KEY_LAST_SUCCESS = "last_success";
     private static final String KEY_LAST_NOTIFIED = "last_notified_version";
     private static final long CHECK_INTERVAL_MS = 6L * 60L * 60L * 1000L;
+    private static final Pattern TASK_LIST = Pattern.compile("(?m)^(\\s*[-*+]\\s+)\\[([ xX])\\]\\s+");
+    private static final Pattern SUMMARY_TAG = Pattern.compile("(?is)<summary>(.*?)</summary>");
     private static InstallPermissionWatcher sPermissionWatcher;
     private static volatile boolean sAutoChecking;
 
@@ -551,20 +568,49 @@ public final class MygramUpdater {
     private static void showUpdateDialog(Activity activity, UpdateInfo info) {
         AlertDialog.Builder builder = new AlertDialog.Builder(activity);
         builder.setTitle(pick("发现新版本 " + versionLabel(info.versionName), "New version " + versionLabel(info.versionName)));
-        StringBuilder msg = new StringBuilder();
+        StringBuilder meta = new StringBuilder();
         if (info.size > 0) {
-            msg.append(pick("安装包大小：", "Package size: ")).append(formatBytes(info.size)).append("\n");
+            meta.append(pick("安装包大小：", "Package size: ")).append(formatBytes(info.size));
         }
         if (info.versionCode > 0) {
-            msg.append(pick("版本号：", "Build: ")).append(info.versionCode).append("\n");
-        }
-        msg.append("\n");
-        if (info.mandatory) {
-            msg.append(pick("此版本为强制更新，建议立即安装。\n\n", "This is a mandatory update; installing now is recommended.\n\n"));
+            if (meta.length() > 0) meta.append("\n");
+            meta.append(pick("版本号：", "Build: ")).append(info.versionCode);
         }
         String log = info.changelog == null ? "" : info.changelog.trim();
-        msg.append(log.isEmpty() ? pick("包含稳定性改进与问题修复。", "Includes stability improvements and bug fixes.") : log);
-        builder.setMessage(msg.toString());
+        String notes = log.isEmpty() ? pick("包含稳定性改进与问题修复。", "Includes stability improvements and bug fixes.") : log;
+        if (info.mandatory) {
+            notes = "**" + pick("此版本为强制更新，建议立即安装。", "This is a mandatory update; installing now is recommended.") + "**\n\n" + notes;
+        }
+        notes = normalizeReleaseMarkdown(notes);
+
+        int horizontal = AndroidUtilities.dp(22);
+        LinearLayout content = new LinearLayout(activity);
+        content.setOrientation(LinearLayout.VERTICAL);
+        content.setPadding(horizontal, AndroidUtilities.dp(6), horizontal, AndroidUtilities.dp(4));
+        if (meta.length() > 0) {
+            TextView metaView = new TextView(activity);
+            metaView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+            metaView.setTextColor(Theme.getColor(Theme.key_dialogTextGray2));
+            metaView.setLineSpacing(AndroidUtilities.dp(2), 1f);
+            metaView.setText(meta);
+            LinearLayout.LayoutParams metaLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            metaLp.bottomMargin = AndroidUtilities.dp(10);
+            content.addView(metaView, metaLp);
+        }
+
+        int textColor = Theme.getColor(Theme.key_dialogTextBlack);
+        int linkColor = Theme.getColor(Theme.key_dialogTextLink);
+        TextView notesView = new TextView(activity);
+        notesView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        notesView.setTextColor(textColor);
+        notesView.setLinkTextColor(linkColor);
+        notesView.setLineSpacing(AndroidUtilities.dp(2), 1f);
+        notesView.setMovementMethod(LinkMovementMethod.getInstance());
+        notesView.setHighlightColor(Color.TRANSPARENT);
+        buildReleaseMarkdown(activity, textColor, linkColor).setMarkdown(notesView, notes);
+        content.addView(notesView, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        builder.setView(content);
         builder.setPositiveButton(pick("立即更新", "Update now"), (dialog, which) -> startDownloadAndInstall(activity, info));
         if (!info.mandatory) {
             builder.setNegativeButton(pick("稍后", "Later"), null);
@@ -573,6 +619,67 @@ public final class MygramUpdater {
         dialog.setCancelable(!info.mandatory);
         dialog.setCanceledOnTouchOutside(false);
         dialog.show();
+    }
+
+    private static Markwon buildReleaseMarkdown(Activity activity, int textColor, int linkColor) {
+        final int codeBackground = Theme.getColor(Theme.key_dialogBackgroundGray);
+        final int blockQuoteColor = Theme.getColor(Theme.key_divider);
+        return Markwon.builder(activity)
+                .usePlugin(StrikethroughPlugin.create())
+                .usePlugin(TablePlugin.create(activity))
+                .usePlugin(HtmlPlugin.create())
+                .usePlugin(new AbstractMarkwonPlugin() {
+                    @Override
+                    public void configureTheme(MarkwonTheme.Builder builder) {
+                        builder.linkColor(linkColor)
+                                .codeTextColor(textColor)
+                                .codeBlockTextColor(textColor)
+                                .codeBackgroundColor(codeBackground)
+                                .codeBlockBackgroundColor(codeBackground)
+                                .blockQuoteColor(blockQuoteColor);
+                    }
+
+                    @Override
+                    public void configureConfiguration(MarkwonConfiguration.Builder builder) {
+                        builder.linkResolver((view, link) -> {
+                            if (view == null || link == null) return;
+                            try {
+                                Uri uri = Uri.parse(link);
+                                String scheme = uri.getScheme();
+                                if ("http".equalsIgnoreCase(scheme) || "https".equalsIgnoreCase(scheme)) {
+                                    Browser.openUrl(view.getContext(), link);
+                                }
+                            } catch (Throwable t) {
+                                FileLog.e("MygramUpdater open link: " + t);
+                            }
+                        });
+                    }
+                })
+                .build();
+    }
+
+    /** Normalises the Markdown features used by GitHub release notes before rendering. */
+    private static String normalizeReleaseMarkdown(String markdown) {
+        String text = markdown.replace("\r\n", "\n").replace('\r', '\n');
+        // Markwon's HTML plugin keeps the tags of unsupported elements such as <details>.
+        text = text.replaceAll("(?m)^[ \\t]*</?details(?:\\s[^>]*)?>[ \\t]*$", "");
+        StringBuffer out = new StringBuffer();
+        Matcher summaries = SUMMARY_TAG.matcher(text);
+        while (summaries.find()) {
+            summaries.appendReplacement(out, Matcher.quoteReplacement("**" + summaries.group(1).trim() + "**"));
+        }
+        summaries.appendTail(out);
+        text = out.toString();
+        // GitHub task lists: render checkboxes instead of showing a literal "[x]".
+        out = new StringBuffer();
+        Matcher tasks = TASK_LIST.matcher(text);
+        while (tasks.find()) {
+            String mark = tasks.group(2).equalsIgnoreCase("x") ? "☑ " : "☐ ";
+            tasks.appendReplacement(out, Matcher.quoteReplacement(tasks.group(1) + mark));
+        }
+        tasks.appendTail(out);
+        // GitHub auto-links the "Full Changelog" URL; CommonMark needs angle brackets.
+        return out.toString().replaceAll("(?m)^(\\*\\*Full Changelog\\*\\*:\\s*)(https?://\\S+)\\s*$", "$1<$2>");
     }
 
     private static File updateApkFile(Activity activity, UpdateInfo info) {
