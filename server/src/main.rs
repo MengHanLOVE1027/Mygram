@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::extract::Request;
-use axum::http::{header, HeaderValue};
+use axum::http::{header, HeaderValue, Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::Response;
 use axum::routing::{delete, get, patch, post, put};
@@ -106,6 +106,12 @@ async fn log_http(req: Request, next: Next) -> Response {
     let started = Instant::now();
     let response = next.run(req).await;
     let status = response.status();
+    // An attachment download is usually issued as many 32 KiB range requests.
+    // A missing/deleted old upload would otherwise produce dozens of identical
+    // 404 lines for one thumbnail; download_media emits its own rate-limited log.
+    if method == Method::GET && status == StatusCode::NOT_FOUND && path.starts_with("/api/v1/media/") {
+        return response;
+    }
     let elapsed_us = started.elapsed().as_micros();
     let elapsed_text = if elapsed_us < 1_000 {
         format!("{:.2}ms", elapsed_us as f64 / 1000.0)

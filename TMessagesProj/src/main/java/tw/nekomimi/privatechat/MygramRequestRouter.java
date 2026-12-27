@@ -1,9 +1,13 @@
 package tw.nekomimi.privatechat;
 
 import android.content.Context;
+import android.content.Intent;
 import android.content.SharedPreferences;
 import android.graphics.BitmapFactory;
+import android.net.Uri;
 import android.os.Build;
+import android.provider.Settings;
+import android.widget.Toast;
 
 import com.google.gson.Gson;
 import com.google.gson.JsonElement;
@@ -29,6 +33,8 @@ import org.telegram.tgnet.TLRPC;
 import org.telegram.tgnet.tl.TL_account;
 import org.telegram.tgnet.tl.TL_update;
 import org.telegram.tgnet.tl.TL_update;
+import org.telegram.ui.ActionBar.AlertDialog;
+import org.telegram.ui.LaunchActivity;
 
 import java.io.ByteArrayOutputStream;
 import java.util.ArrayList;
@@ -74,6 +80,11 @@ public final class MygramRequestRouter {
     // Media keys are immutable per media id. Remember an unreadable key so image
     // loaders do not re-download every chunk of a large legacy attachment forever.
     private static final ConcurrentHashMap<Long, String> MEDIA_FAILED_KEYS = new ConcurrentHashMap<>();
+    // A server-side 404 is final for this app run: a single picture is fetched in
+    // many range requests, and each one would otherwise make the same failing API call.
+    private static final ConcurrentHashMap<Long, Long> MEDIA_MISSING_UNTIL = new ConcurrentHashMap<>();
+    private static final long MEDIA_MISSING_TTL_MS = 10 * 60_000L;
+    private static final AtomicBoolean MEDIA_MISSING_NOTICE_SHOWN = new AtomicBoolean(false);
     private static final ConcurrentHashMap<Long, Long> LIVE_VIDEO_IDS = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<Long, String> UPLOADED_TYPES = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<Long, Object> MEDIA_LOCKS = new ConcurrentHashMap<>();
@@ -221,6 +232,10 @@ public final class MygramRequestRouter {
                 expireSessionIfTokenMatches(account, requestToken);
             }
             error = error(e.getStatus(), e.getMessage());
+        } catch (MediaUnavailableException e) {
+            // Already reported once for this media id. FileLoadOperation still needs
+            // the 404 result, but every cached range request must not add another log line.
+            error = error(404, e.getMessage());
         } catch (Throwable e) {
             String message = e.getMessage();
             FileLog.e("MygramRouter " + request.getClass().getSimpleName() + " -> " + e.getClass().getSimpleName() + ": " + message);
@@ -3938,34 +3953,51 @@ public final class MygramRequestRouter {
             throw new PrivateApiException(404, MygramStrings.pick("媒体不存在", "Media not found"));
         }
         byte[] data = MEDIA_BYTES.get(mediaId);
+        if (data == null && isMediaMissing(mediaId)) {
+            throw new MediaUnavailableException(MygramStrings.pick("媒体不存在", "Media not found"));
+        }
         if (data == null) {
             Object lock = MEDIA_LOCKS.computeIfAbsent(mediaId, k -> new Object());
-            synchronized (lock) {
-                data = MEDIA_BYTES.get(mediaId);
-                if (data == null) {
-                    String mediaKey = MygramE2ee.getMediaKey(mediaId);
-                    String failedKey = MEDIA_FAILED_KEYS.get(mediaId);
-                    if (failedKey != null && failedKey.equals(mediaKey)) {
-                        throw new PrivateApiException(422, MygramStrings.pick(
-                                "这张媒体由旧加密密钥保护，当前设备没有对应密钥，无法解密。请让发送者重新发送。",
-                                "This attachment was encrypted with an old key that this device no longer has. Ask the sender to resend it."));
-                    }
-                    try {
-                        data = client.downloadMediaById(mediaId);
-                        MEDIA_FAILED_KEYS.remove(mediaId);
-                    } catch (Exception e) {
-                        String message = e.getMessage();
-                        if (message != null && (message.contains("缺少密钥") || message.contains("媒体解密失败"))) {
-                            MEDIA_FAILED_KEYS.put(mediaId, mediaKey);
+            try {
+                synchronized (lock) {
+                    data = MEDIA_BYTES.get(mediaId);
+                    if (data == null) {
+                        if (isMediaMissing(mediaId)) {
+                            throw new MediaUnavailableException(MygramStrings.pick("媒体不存在", "Media not found"));
                         }
-                        throw e;
+                        String mediaKey = MygramE2ee.getMediaKey(mediaId);
+                        String failedKey = MEDIA_FAILED_KEYS.get(mediaId);
+                        if (failedKey != null && failedKey.equals(mediaKey)) {
+                            throw new PrivateApiException(422, MygramStrings.pick(
+                                    "这张媒体由旧加密密钥保护，当前设备没有对应密钥，无法解密。请让发送者重新发送。",
+                                    "This attachment was encrypted with an old key that this device no longer has. Ask the sender to resend it."));
+                        }
+                        try {
+                            data = client.downloadMediaById(mediaId);
+                            MEDIA_FAILED_KEYS.remove(mediaId);
+                        } catch (Exception e) {
+                            String message = e.getMessage();
+                            if (message != null && (message.contains("缺少密钥") || message.contains("媒体解密失败"))) {
+                                MEDIA_FAILED_KEYS.put(mediaId, mediaKey);
+                            }
+                            if (e instanceof PrivateApiException) {
+                                int status = ((PrivateApiException) e).getStatus();
+                                if (status == 404 || status == 410) {
+                                    markMediaMissing(mediaId);
+                                }
+                            }
+                            throw e;
+                        }
+                        FileLog.d("MygramRouter getFile downloaded mediaId=" + mediaId + " bytes=" + data.length);
+                        if (MEDIA_BYTES.size() > 40) {
+                            MEDIA_BYTES.clear();
+                        }
+                        MEDIA_BYTES.put(mediaId, data);
                     }
-                    FileLog.d("MygramRouter getFile downloaded mediaId=" + mediaId + " bytes=" + data.length);
-                    if (MEDIA_BYTES.size() > 40) MEDIA_BYTES.clear();
-                    MEDIA_BYTES.put(mediaId, data);
                 }
+            } finally {
+                MEDIA_LOCKS.remove(mediaId, lock);
             }
-            MEDIA_LOCKS.remove(mediaId, lock);
         }
         int total = data.length;
         int offset = (int) Math.max(0, Math.min(req.offset, total));
@@ -3981,6 +4013,85 @@ public final class MygramRequestRouter {
         res.mtime = (int) (System.currentTimeMillis() / 1000);
         res.bytes = buffer;
         return res;
+    }
+
+    /** Small checked exception for range requests answered locally from the 404 cache. */
+    private static final class MediaUnavailableException extends Exception {
+        MediaUnavailableException(String message) {
+            super(message);
+        }
+    }
+
+    private static boolean isMediaMissing(long mediaId) {
+        Long until = MEDIA_MISSING_UNTIL.get(mediaId);
+        if (until == null) {
+            return false;
+        }
+        if (until <= System.currentTimeMillis()) {
+            MEDIA_MISSING_UNTIL.remove(mediaId, until);
+            return false;
+        }
+        return true;
+    }
+
+    private static void markMediaMissing(long mediaId) {
+        long now = System.currentTimeMillis();
+        if (MEDIA_MISSING_UNTIL.size() > 512) {
+            for (Map.Entry<Long, Long> entry : MEDIA_MISSING_UNTIL.entrySet()) {
+                if (entry.getValue() <= now) {
+                    MEDIA_MISSING_UNTIL.remove(entry.getKey(), entry.getValue());
+                }
+            }
+        }
+        MEDIA_MISSING_UNTIL.put(mediaId, now + MEDIA_MISSING_TTL_MS);
+        notifyMissingMedia();
+    }
+
+    /**
+     * The server intentionally clears old chats and uploads; this phone can still
+     * hold Telegram's local message rows pointing at those deleted attachments.
+     * Tell the user once per app run and offer the system app-info page so they
+     * can clear local data, instead of leaving them with silent infinite retries.
+     */
+    private static void notifyMissingMedia() {
+        if (!MEDIA_MISSING_NOTICE_SHOWN.compareAndSet(false, true)) {
+            return;
+        }
+        Context context = ApplicationLoader.applicationContext;
+        if (context == null) {
+            MEDIA_MISSING_NOTICE_SHOWN.set(false);
+            return;
+        }
+        AndroidUtilities.runOnUIThread(() -> {
+            try {
+                String title = MygramStrings.pick("部分旧聊天记录已失效", "Some cached chats are out of date");
+                String message = MygramStrings.pick(
+                        "服务器上对应的旧消息和附件已经被清理，但手机里仍保留着本地聊天缓存，因此这些图片无法下载。\n\n清除本应用的数据并重新登录后，失效记录就会消失。",
+                        "The old messages and files for this chat were cleared on the server, but this phone still has cached copies, so these images cannot be downloaded.\n\nClear this app's data and sign in again to remove the stale records.");
+                LaunchActivity activity = LaunchActivity.instance;
+                if (activity != null && !activity.isFinishing() && !activity.isDestroyed() && !ApplicationLoader.mainInterfacePaused) {
+                    AlertDialog.Builder builder = new AlertDialog.Builder(activity);
+                    builder.setTitle(title);
+                    builder.setMessage(message);
+                    builder.setPositiveButton(MygramStrings.pick("打开应用信息", "App info"), (dialog, which) -> {
+                        try {
+                            Intent intent = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS);
+                            intent.setData(Uri.fromParts("package", context.getPackageName(), null));
+                            activity.startActivity(intent);
+                        } catch (Throwable t) {
+                            FileLog.e("MygramRouter open app info failed: " + t);
+                        }
+                    });
+                    builder.setNegativeButton(MygramStrings.pick("稍后", "Later"), null);
+                    builder.show();
+                } else {
+                    Toast.makeText(context.getApplicationContext(), title + "\n" + MygramStrings.pick(
+                            "请清除本应用的数据后重新登录。", "Clear this app's data, then sign in again."), Toast.LENGTH_LONG).show();
+                }
+            } catch (Throwable t) {
+                FileLog.e("MygramRouter missing-media notice failed: " + t);
+            }
+        });
     }
 
     private static long inputUserId(TLRPC.InputUser user, long selfId) {

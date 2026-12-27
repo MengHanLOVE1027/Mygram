@@ -10,7 +10,9 @@ use rand::RngCore;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use crate::auth::{auth_from_headers, issue_device_token, issue_token, AuthUser};
 use crate::error::{ApiError, ApiResult};
@@ -2152,7 +2154,7 @@ pub async fn download_media(
             .query_row("SELECT owner_id FROM media WHERE id = ?1", params![id], |r| r.get(0))
             .optional()?;
         let Some(owner_id) = owner_id else {
-            return Err(ApiError::not_found("media not found"));
+            return Err(media_not_found(id, "database row missing"));
         };
         let mut allowed = owner_id == auth.id;
         if !allowed {
@@ -2182,9 +2184,9 @@ pub async fn download_media(
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()?
-        .ok_or_else(|| ApiError::not_found("media not found"))?
+        .ok_or_else(|| media_not_found(id, "database row missing"))?
     };
-    let data = std::fs::read(&path).map_err(|_| ApiError::not_found("media file missing"))?;
+    let data = std::fs::read(&path).map_err(|_| media_not_found(id, "file missing on disk"))?;
     crate::log::info("MEDIA", format!("download id={} bytes={} mime={}", id, data.len(), mime));
     let mut resp = data.into_response();
     resp.headers_mut().insert(
@@ -2196,6 +2198,26 @@ pub async fn download_media(
         resp.headers_mut().insert(header::CONTENT_DISPOSITION, v);
     }
     Ok(resp)
+}
+
+/// A phone with stale local history repeatedly asks for old attachment ids in
+/// small ranges. Keep one warning per id per five minutes instead of a warning
+/// (and an HTTP 404 line) for every range. The per-range HTTP line is also
+/// skipped in `log_http`, so the first log in each window is enough to diagnose it.
+fn media_not_found(id: i64, reason: &str) -> ApiError {
+    static LAST_LOGGED: OnceLock<Mutex<HashMap<i64, Instant>>> = OnceLock::new();
+    const LOG_INTERVAL: Duration = Duration::from_secs(5 * 60);
+    let now = Instant::now();
+    let mut logged = LAST_LOGGED.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap_or_else(|e| e.into_inner());
+    let should_log = logged.get(&id).map_or(true, |last| now.duration_since(*last) >= LOG_INTERVAL);
+    if should_log {
+        crate::log::warn("MEDIA", format!("download id={} unavailable: {}; suppressing repeats for 5 minutes", id, reason));
+        logged.insert(id, now);
+        if logged.len() > 4096 {
+            logged.retain(|_, last| now.duration_since(*last) < LOG_INTERVAL);
+        }
+    }
+    ApiError::not_found("media not found").silent()
 }
 
 fn url_encode(s: &str) -> String {
