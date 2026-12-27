@@ -10,6 +10,7 @@ mod ws;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use axum::extract::Request;
 use axum::http::{header, HeaderValue};
@@ -32,6 +33,7 @@ pub struct Event {
 #[derive(Clone)]
 pub struct AppState {
     pub db: Arc<Mutex<Connection>>,
+    pub events_db: Arc<Mutex<Connection>>,
     pub tx: broadcast::Sender<Event>,
     pub secret: Arc<String>,
     pub upload_dir: Arc<PathBuf>,
@@ -40,7 +42,54 @@ pub struct AppState {
 
 impl AppState {
     pub fn emit(&self, to: Vec<i64>, payload: Value) {
-        let _ = self.tx.send(Event { to, payload: payload.to_string() });
+        let typ = payload.get("type").and_then(Value::as_str).unwrap_or("");
+        // Ephemeral signals are only meaningful while a socket is connected.
+        // Everything else goes through the per-user PTS log so it can be replayed.
+        if matches!(typ, "presence" | "typing" | "hello" | "pong" | "error" | "session.revoked") {
+            let _ = self.tx.send(Event { to, payload: payload.to_string() });
+            return;
+        }
+        if let Err(e) = self.emit_durable(to.clone(), &payload) {
+            log::error("SYNC", format!("persist update failed: {e}; broadcasting without pts"));
+            let _ = self.tx.send(Event { to, payload: payload.to_string() });
+        }
+    }
+
+    fn emit_durable(&self, to: Vec<i64>, payload: &Value) -> rusqlite::Result<()> {
+        let recipients: std::collections::BTreeSet<i64> = to.into_iter().filter(|uid| *uid > 0).collect();
+        if recipients.is_empty() {
+            return Ok(());
+        }
+        let mut pending = Vec::with_capacity(recipients.len());
+        {
+            let mut conn = self.events_db.lock().unwrap();
+            let tx = conn.transaction()?;
+            let now = repo::now_ms();
+            let base = payload.to_string();
+            for uid in recipients {
+                let current = repo::ensure_sync_state(&tx, uid)?;
+                let pts = current + 1;
+                tx.execute(
+                    "UPDATE user_sync_state SET pts = ?1 WHERE user_id = ?2",
+                    rusqlite::params![pts, uid],
+                )?;
+                tx.execute(
+                    "INSERT INTO user_updates (user_id, pts, payload, created_at) VALUES (?1, ?2, ?3, ?4)",
+                    rusqlite::params![uid, pts, base, now],
+                )?;
+                pending.push((uid, pts));
+            }
+            tx.commit()?;
+        }
+        // Only publish after the durable rows are committed.
+        for (uid, pts) in pending {
+            if let Some(obj) = payload.as_object() {
+                let mut stamped = obj.clone();
+                stamped.insert("pts".into(), Value::from(pts));
+                let _ = self.tx.send(Event { to: vec![uid], payload: Value::Object(stamped).to_string() });
+            }
+        }
+        Ok(())
     }
 }
 
@@ -156,11 +205,14 @@ async fn main() {
 
     let conn = Connection::open(&db_path).expect("open sqlite db");
     repo::init_db(&conn).expect("init db schema");
+    let events_db = Connection::open(&db_path).expect("open sqlite events db");
+    let _ = events_db.busy_timeout(Duration::from_secs(5));
     log::info("DB", format!("SQLite ready: {} (schema ok)", db_path));
 
     let (tx, _) = broadcast::channel::<Event>(2048);
     let state = AppState {
         db: Arc::new(Mutex::new(conn)),
+        events_db: Arc::new(Mutex::new(events_db)),
         tx,
         secret: Arc::new(secret),
         upload_dir: Arc::new(PathBuf::from(upload_dir)),
@@ -177,6 +229,8 @@ async fn main() {
         .route("/users/me", get(handlers::get_me).patch(handlers::update_me))
         .route("/users/search", get(handlers::search_users))
         .route("/users/{id}", get(handlers::get_user))
+        .route("/sync/state", get(handlers::sync_state))
+        .route("/sync/difference", get(handlers::sync_difference))
         .route("/chats", get(handlers::list_chats).post(handlers::create_chat))
         .route("/channels/join", post(handlers::join_channel))
         .route("/channels/search", get(handlers::search_channels))
@@ -184,6 +238,10 @@ async fn main() {
         .route("/chats/{id}/members", post(handlers::add_members))
         .route("/chats/{id}/members/{uid}", delete(handlers::remove_member))
         .route("/chats/{id}/admins/{uid}", post(handlers::set_admin))
+        .route("/chats/{id}/banned/{uid}", put(handlers::set_banned))
+        .route("/chats/{id}/join-requests/{uid}", post(handlers::decide_join_request))
+        .route("/chats/{id}/settings", patch(handlers::update_chat_settings))
+        .route("/chats/{id}/transfer-owner", post(handlers::transfer_owner))
         .route("/chats/{id}/read", post(handlers::mark_read))
         .route("/chats/{id}/typing", post(handlers::typing))
         .route("/chats/{id}/ttl", post(handlers::set_chat_ttl))

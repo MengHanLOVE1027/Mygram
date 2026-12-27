@@ -143,6 +143,19 @@ pub fn init_db(conn: &Connection) -> rusqlite::Result<()> {
         );
         CREATE INDEX IF NOT EXISTS idx_audit_logs_created ON audit_logs(id DESC);
 
+        CREATE TABLE IF NOT EXISTS user_sync_state (
+            user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+            pts INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS user_updates (
+            user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            pts INTEGER NOT NULL,
+            payload TEXT NOT NULL,
+            created_at INTEGER NOT NULL,
+            PRIMARY KEY(user_id, pts)
+        );
+        CREATE INDEX IF NOT EXISTS idx_user_updates_created ON user_updates(created_at);
+
         "#,
     )?;
 
@@ -242,12 +255,61 @@ pub fn init_db(conn: &Connection) -> rusqlite::Result<()> {
     if !cm_cols.iter().any(|c| c == "last_read_at") {
         conn.execute("ALTER TABLE chat_members ADD COLUMN last_read_at INTEGER NOT NULL DEFAULT 0", [])?;
     }
+    if !chat_cols.iter().any(|c| c == "settings") {
+        conn.execute("ALTER TABLE chats ADD COLUMN settings TEXT NOT NULL DEFAULT '{}'", [])?;
+    }
+    if !cm_cols.iter().any(|c| c == "admin_rights") {
+        conn.execute("ALTER TABLE chat_members ADD COLUMN admin_rights TEXT NOT NULL DEFAULT '{}'", [])?;
+    }
+    if !cm_cols.iter().any(|c| c == "banned_rights") {
+        conn.execute("ALTER TABLE chat_members ADD COLUMN banned_rights TEXT NOT NULL DEFAULT '{}'", [])?;
+    }
+    if !cm_cols.iter().any(|c| c == "ban_until") {
+        conn.execute("ALTER TABLE chat_members ADD COLUMN ban_until INTEGER NOT NULL DEFAULT 0", [])?;
+    }
+    if !cm_cols.iter().any(|c| c == "rank") {
+        conn.execute("ALTER TABLE chat_members ADD COLUMN rank TEXT NOT NULL DEFAULT ''", [])?;
+    }
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS chat_bans (
+            chat_id INTEGER NOT NULL,
+            user_id INTEGER NOT NULL,
+            rights TEXT NOT NULL DEFAULT '{}',
+            until INTEGER NOT NULL DEFAULT 0,
+            banned_by INTEGER NOT NULL,
+            banned_at INTEGER NOT NULL,
+            PRIMARY KEY(chat_id, user_id)
+        );
+        CREATE TABLE IF NOT EXISTS chat_join_requests (
+            chat_id INTEGER NOT NULL,
+            user_id INTEGER NOT NULL,
+            created_at INTEGER NOT NULL,
+            PRIMARY KEY(chat_id, user_id)
+        );",
+    )?;
     let now = now_ms();
     conn.execute(
         "INSERT OR IGNORE INTO audit_settings (id, updated_at) VALUES (1, ?1)",
         params![now],
     )?;
     Ok(())
+}
+
+/// Starting PTS for each account's private update stream. Starting above legacy
+/// placeholder states (which used pts=1) lets existing installs detect a gap and
+/// catch up once, without any per-user migration step.
+pub const SYNC_BASE_PTS: i64 = 1000;
+
+pub fn ensure_sync_state(conn: &Connection, user_id: i64) -> rusqlite::Result<i64> {
+    conn.execute(
+        "INSERT OR IGNORE INTO user_sync_state (user_id, pts) VALUES (?1, ?2)",
+        params![user_id, SYNC_BASE_PTS],
+    )?;
+    conn.query_row(
+        "SELECT pts FROM user_sync_state WHERE user_id = ?1",
+        params![user_id],
+        |r| r.get(0),
+    )
 }
 
 pub fn user_json(row: &Row<'_>) -> rusqlite::Result<Value> {
@@ -307,6 +369,171 @@ pub fn member_role(conn: &Connection, chat_id: i64, user_id: i64) -> rusqlite::R
         |r| r.get(0),
     )
     .optional()
+}
+
+pub const ADMIN_RIGHT_KEYS: &[&str] = &[
+    "changeInfo", "postMessages", "editMessages", "deleteMessages", "banUsers",
+    "inviteUsers", "pinMessages", "addAdmins", "anonymous", "manageCall", "other",
+    "manageTopics", "postStories", "editStories", "deleteStories",
+    "manageDirectMessages", "manageRanks", "manageLinkedPeers", "manageWelcomeMessages",
+];
+
+pub const BANNED_RIGHT_KEYS: &[&str] = &[
+    "viewMessages", "sendMessages", "sendMedia", "sendStickers", "sendGifs",
+    "sendGames", "sendInline", "embedLinks", "sendPolls", "changeInfo",
+    "inviteUsers", "pinMessages", "manageTopics", "sendPhotos", "sendVideos",
+    "sendRoundvideos", "sendAudios", "sendVoices", "sendDocs", "sendPlain",
+    "editRank", "sendReactions", "manageLinkedPeers",
+];
+
+pub fn default_chat_settings() -> Value {
+    json!({
+        "slowMode": 0,
+        "participantsHidden": false,
+        "joinToSend": false,
+        "joinByRequest": false,
+        "signatures": false,
+        "noForwards": false,
+        "reactionsMode": "all",
+        "availableReactions": [],
+        "defaultBannedRights": {},
+        "wallpaper": Value::Null,
+        "forum": false,
+        "color": 0,
+        "emojiStatusDocumentId": 0,
+        "emojiStatusUntil": 0,
+        "usernameActive": true,
+        "discussionChatId": 0,
+        "location": ""
+    })
+}
+
+pub fn chat_settings(conn: &Connection, chat_id: i64) -> rusqlite::Result<Value> {
+    let raw: Option<String> = conn
+        .query_row("SELECT settings FROM chats WHERE id = ?1", params![chat_id], |r| r.get(0))
+        .optional()?;
+    let mut out = default_chat_settings();
+    if let Some(obj) = raw.and_then(|s| serde_json::from_str::<Value>(&s).ok()).and_then(|v| v.as_object().cloned()) {
+        for (k, v) in obj {
+            out[k] = v;
+        }
+    }
+    Ok(out)
+}
+
+pub fn save_chat_settings(conn: &Connection, chat_id: i64, settings: &Value) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE chats SET settings = ?1, updated_at = ?2 WHERE id = ?3",
+        params![settings.to_string(), now_ms(), chat_id],
+    )?;
+    Ok(())
+}
+
+pub fn clean_rights(value: Option<&Value>, keys: &[&str]) -> Value {
+    let mut out = serde_json::Map::new();
+    if let Some(obj) = value.and_then(|v| v.as_object()) {
+        for key in keys {
+            if obj.get(*key).and_then(|v| v.as_bool()).unwrap_or(false) {
+                out.insert((*key).to_string(), Value::Bool(true));
+            }
+        }
+    }
+    Value::Object(out)
+}
+
+pub fn parse_rights(raw: &str) -> Value {
+    serde_json::from_str::<Value>(raw).unwrap_or_else(|_| json!({}))
+}
+
+pub fn default_admin_rights() -> Value {
+    let mut obj = serde_json::Map::new();
+    for key in ["changeInfo", "postMessages", "editMessages", "deleteMessages", "banUsers", "inviteUsers", "pinMessages", "manageTopics"] {
+        obj.insert(key.to_string(), Value::Bool(true));
+    }
+    Value::Object(obj)
+}
+
+pub fn effective_admin_rights(conn: &Connection, chat_id: i64, user_id: i64) -> rusqlite::Result<Value> {
+    let role: Option<String> = conn
+        .query_row(
+            "SELECT role FROM chat_members WHERE chat_id = ?1 AND user_id = ?2",
+            params![chat_id, user_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    match role.as_deref() {
+        Some("owner") => {
+            let mut obj = serde_json::Map::new();
+            for key in ADMIN_RIGHT_KEYS {
+                obj.insert((*key).to_string(), Value::Bool(true));
+            }
+            Ok(Value::Object(obj))
+        }
+        Some("admin") => {
+            let raw: String = conn
+                .query_row(
+                    "SELECT admin_rights FROM chat_members WHERE chat_id = ?1 AND user_id = ?2",
+                    params![chat_id, user_id],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .unwrap_or_else(|| "{}".to_string());
+            Ok(clean_rights(Some(&parse_rights(&raw)), ADMIN_RIGHT_KEYS))
+        }
+        _ => Ok(json!({})),
+    }
+}
+
+pub fn has_admin_right(conn: &Connection, chat_id: i64, user_id: i64, right: &str) -> rusqlite::Result<bool> {
+    let role = member_role(conn, chat_id, user_id)?;
+    if role.as_deref() == Some("owner") {
+        return Ok(true);
+    }
+    if role.as_deref() != Some("admin") {
+        return Ok(false);
+    }
+    Ok(effective_admin_rights(conn, chat_id, user_id)?
+        .get(right)
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false))
+}
+
+/// Restrictions that apply to `user_id` right now: chat-wide default banned rights
+/// merged with the member's personal restrictions (ignored when expired).
+pub fn effective_banned_rights(conn: &Connection, chat_id: i64, user_id: i64) -> rusqlite::Result<Value> {
+    let role = member_role(conn, chat_id, user_id)?;
+    if role.as_deref() == Some("owner") || role.as_deref() == Some("admin") {
+        return Ok(json!({}));
+    }
+    let settings = chat_settings(conn, chat_id)?;
+    let mut out = serde_json::Map::new();
+    if let Some(default) = settings.get("defaultBannedRights").and_then(|v| v.as_object()) {
+        for key in BANNED_RIGHT_KEYS {
+            if default.get(*key).and_then(|v| v.as_bool()).unwrap_or(false) {
+                out.insert((*key).to_string(), Value::Bool(true));
+            }
+        }
+    }
+    let personal: Option<(String, i64)> = conn
+        .query_row(
+            "SELECT banned_rights, ban_until FROM chat_members WHERE chat_id = ?1 AND user_id = ?2",
+            params![chat_id, user_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    if let Some((raw, until)) = personal {
+        if until == 0 || until > now_ms() {
+            let value = clean_rights(Some(&parse_rights(&raw)), BANNED_RIGHT_KEYS);
+            if let Some(obj) = value.as_object() {
+                for (k, v) in obj {
+                    if v.as_bool().unwrap_or(false) {
+                        out.insert(k.clone(), Value::Bool(true));
+                    }
+                }
+            }
+        }
+    }
+    Ok(Value::Object(out))
 }
 
 pub fn media_json(conn: &Connection, media_id: Option<i64>) -> rusqlite::Result<Value> {
@@ -384,6 +611,7 @@ pub fn message_json(conn: &Connection, message_id: i64, include_versions: bool) 
     };
     let sender_username: String = r.get("sender_username")?;
     let sender_display_name: String = r.get("sender_display_name")?;
+    let sender_name = if sender_display_name.is_empty() { sender_username.clone() } else { sender_display_name };
     let media = media_json(conn, media_id)?;
     let video_media = media_json(conn, video_media_id)?;
     let is_deleted = deleted_at.is_some();
@@ -394,7 +622,7 @@ pub fn message_json(conn: &Connection, message_id: i64, include_versions: bool) 
         "sender": {
             "id": sender_id,
             "username": sender_username,
-            "displayName": if sender_display_name.is_empty() { sender_username } else { sender_display_name },
+            "displayName": sender_name.clone(),
             "avatarMediaId": r.get::<_, Option<i64>>("sender_avatar_media_id")?,
             "publicKey": r.get::<_, Option<String>>("sender_public_key").unwrap_or(None).unwrap_or_default()
         },
@@ -419,6 +647,17 @@ pub fn message_json(conn: &Connection, message_id: i64, include_versions: bool) 
         "pinnedAt": r.get::<_, Option<i64>>("pinned_at").unwrap_or(None),
         "reactions": reactions_json(conn, id)?
     });
+    if let Ok(kind) = conn.query_row("SELECT kind FROM chats WHERE id = ?1", params![chat_id], |r| r.get::<_, String>(0)) {
+        if kind != "dm" {
+            let settings = chat_settings(conn, chat_id)?;
+            if settings["signatures"].as_bool().unwrap_or(false) {
+                out["postAuthor"] = json!(sender_name);
+            }
+            if settings["noForwards"].as_bool().unwrap_or(false) {
+                out["noForwards"] = json!(true);
+            }
+        }
+    }
     if include_versions {
         let mut vs = conn.prepare(
             "SELECT v.version, v.text, v.editor_id, v.created_at, COALESCE(u.public_key, '') \
@@ -458,6 +697,7 @@ pub fn chat_json(conn: &Connection, chat_id: i64, viewer_id: i64) -> rusqlite::R
     let created_at: i64 = r.get("created_at")?;
     let updated_at: i64 = r.get("updated_at")?;
     let ttl_period: i64 = r.get("ttl_period").unwrap_or(0);
+    let settings = chat_settings(conn, id)?;
 
     let member_count: i64 = conn.query_row(
         "SELECT COUNT(*) FROM chat_members WHERE chat_id = ?1",
@@ -488,6 +728,8 @@ pub fn chat_json(conn: &Connection, chat_id: i64, viewer_id: i64) -> rusqlite::R
     } else {
         0
     };
+    let my_rights = if role.is_some() { effective_admin_rights(conn, id, viewer_id)? } else { json!({}) };
+    let my_banned = if role.is_some() { effective_banned_rights(conn, id, viewer_id)? } else { json!({}) };
     let peer_last_read_id: Option<i64> = conn
         .query_row(
             "SELECT MIN(last_read_id) FROM chat_members WHERE chat_id = ?1 AND user_id != ?2",
@@ -553,8 +795,28 @@ pub fn chat_json(conn: &Connection, chat_id: i64, viewer_id: i64) -> rusqlite::R
         "createdAt": created_at,
         "updatedAt": updated_at,
         "ttlPeriod": ttl_period,
+        "slowMode": settings["slowMode"],
+        "participantsHidden": settings["participantsHidden"],
+        "joinToSend": settings["joinToSend"],
+        "joinByRequest": settings["joinByRequest"],
+        "signatures": settings["signatures"],
+        "noForwards": settings["noForwards"],
+        "reactionsMode": settings["reactionsMode"],
+        "availableReactions": settings["availableReactions"],
+        "defaultBannedRights": settings["defaultBannedRights"],
+        "wallpaper": settings["wallpaper"],
+        "forum": settings["forum"],
+        "color": settings["color"],
+        "emojiStatusDocumentId": settings["emojiStatusDocumentId"],
+        "emojiStatusUntil": settings["emojiStatusUntil"],
+        "usernameActive": settings["usernameActive"],
+        "discussionChatId": settings["discussionChatId"],
+        "location": settings["location"],
+        "settings": settings,
         "memberCount": member_count,
         "myRole": role,
+        "myRights": my_rights,
+        "myBannedRights": my_banned,
         "lastReadId": last_read_id,
         "peerLastReadId": peer_last_read_id.unwrap_or(last_message_id.unwrap_or(0)),
         "peerLastReadAt": peer_last_read_at,

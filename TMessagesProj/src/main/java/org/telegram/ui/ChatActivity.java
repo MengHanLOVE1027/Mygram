@@ -4704,10 +4704,6 @@ public class ChatActivity extends BaseFragment implements
                             headerItem.lazilyAddSubItem(delete_chat, R.drawable.msg_leave, LocaleController.getString(R.string.LeaveChannelMenu));
                         }
                     }
-                    if (ChatObject.hasAdminRights(currentChat) && !ChatObject.isMonoForum(currentChat)) {
-                        headerItem.lazilyAddColoredGap();
-                        headerItem.lazilyAddSubItem(recent_actions, R.drawable.msg_log, LocaleController.getString(R.string.EventLog));
-                    }
                 } else if (!ChatObject.isChannel(currentChat) && getDialogId() != UserObject.VERIFY) {
                     if (currentChat != null) {
                         headerItem.lazilyAddSubItem(delete_chat, R.drawable.msg_leave, LocaleController.getString(R.string.DeleteAndExit));

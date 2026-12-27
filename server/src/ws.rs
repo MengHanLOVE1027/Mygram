@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 use tokio::sync::broadcast::error::RecvError;
 
 use crate::auth::auth_from_token;
-use crate::repo::{member_ids, member_role, message_json, now_ms};
+use crate::repo::{member_ids, member_role, now_ms};
 use crate::AppState;
 
 #[derive(Deserialize)]
@@ -81,41 +81,9 @@ async fn handle_socket(
     let peers = presence_peers(&state, uid);
     state.emit(peers.clone(), json!({ "type": "presence", "data": { "userId": uid, "online": true } }));
     let _ = send_json(&mut socket, json!({ "type": "hello", "data": { "userId": uid, "time": now_ms() } })).await;
-    // 离线补偿：把用户尚未读到的消息补发一遍（客户端会做本地去重）
-    let missed_ids: Vec<i64> = {
-        let conn = state.db.lock().unwrap();
-        let now = now_ms();
-        let mut stmt = conn
-            .prepare(
-                "SELECT m.id FROM messages m JOIN chat_members cm ON cm.chat_id = m.chat_id AND cm.user_id = ?1 \
-                 WHERE m.id > cm.last_read_id AND m.sender_id != ?1 AND m.deleted_at IS NULL \
-                 AND (m.expires_at IS NULL OR m.expires_at > ?2) AND m.created_at >= cm.joined_at \
-                 ORDER BY m.id ASC LIMIT 200",
-            )
-            .ok();
-        if let Some(stmt) = stmt.as_mut() {
-            stmt.query_map(params![uid, now], |r| r.get::<_, i64>(0))
-                .map(|rows| rows.filter_map(|x| x.ok()).collect())
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        }
-    };
-    let mut missed_events = Vec::new();
-    for mid in missed_ids {
-        let conn = state.db.lock().unwrap();
-        let chat_id: Option<i64> = conn
-            .query_row("SELECT chat_id FROM messages WHERE id = ?1", params![mid], |r| r.get(0))
-            .ok();
-        if let Some(cid) = chat_id {
-            if let Ok(Some(msg)) = message_json(&conn, mid, false) {
-                missed_events.push(json!({ "type": "message.new", "data": { "chatId": cid, "message": msg } }));
-            }
-        }
-    }
-    for ev in missed_events {
-        if !send_json(&mut socket, ev).await { break; }
-    }
+    // Offline catch-up is driven by the durable per-account PTS log (the
+    // client calls updates.getDifference on open). Do not replay raw messages
+    // here: those carried no PTS and could race ahead of the delta stream.
 
     let mut ping = tokio::time::interval(Duration::from_secs(25));
     ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);

@@ -1289,13 +1289,6 @@ public class ChatEditActivity extends BaseFragment implements ImageUpdater.Image
             });
             channelAffiliateProgramsCell.setVisibility(View.GONE);
 
-            if (ChatObject.isChannel(currentChat) || currentChat.gigagroup) {
-                logCell = new TextCell(context);
-                logCell.setTextAndIcon(LocaleController.getString(R.string.EventLog), R.drawable.msg_log, false);
-                ThemeBind.selectorBackground(logCell, Theme.getSelectorDrawable(false), null, ThemeBind.of(Theme.key_listSelector));
-                logCell.setOnClickListener(v -> presentFragment(new ChannelAdminLogActivity(currentChat)));
-            }
-
             if (ChatObject.isBoostSupported(currentChat) && ChatObject.hasAdminRights(currentChat)) {
                 statsAndBoosts = new TextCell(context);
                 statsAndBoosts.setTextAndIcon(getString(R.string.StatisticsAndBoosts), R.drawable.msg_stats, true);

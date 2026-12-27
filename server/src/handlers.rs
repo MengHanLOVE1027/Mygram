@@ -14,13 +14,73 @@ use serde_json::{json, Value};
 use crate::auth::{auth_from_headers, issue_token, AuthUser};
 use crate::error::{ApiError, ApiResult};
 use crate::repo::{
-    chat_json, fetch_user, media_json, member_ids, member_role, message_json, now_ms, user_json,
-    write_audit_log,
+    chat_json, chat_settings, clean_rights, default_admin_rights, default_chat_settings,
+    effective_admin_rights, effective_banned_rights, fetch_user, has_admin_right, media_json,
+    member_ids, member_role, message_json, now_ms, parse_rights, save_chat_settings, user_json,
+    write_audit_log, ADMIN_RIGHT_KEYS, BANNED_RIGHT_KEYS,
 };
 use crate::AppState;
 
 pub async fn health() -> Json<Value> {
     Json(json!({ "ok": true, "service": "mygram-server", "time": now_ms() }))
+}
+
+#[derive(Deserialize)]
+pub struct SyncDifferenceQuery {
+    pub pts: Option<i64>,
+    pub limit: Option<i64>,
+}
+
+/// Current per-account PTS. A fresh account starts at SYNC_BASE_PTS rather than
+/// zero so the client can tell "never synced" apart from "up to date".
+pub async fn sync_state(State(state): State<AppState>, headers: HeaderMap) -> ApiResult<Json<Value>> {
+    let auth = auth_from_headers(&headers, &state.db.lock().unwrap(), &state.secret)?;
+    let conn = state.events_db.lock().unwrap();
+    let pts = crate::repo::ensure_sync_state(&conn, auth.id).map_err(|e| ApiError::internal(format!("sync state: {e}")))?;
+    Ok(Json(json!({ "pts": pts, "date": now_ms() / 1000 })))
+}
+
+/// Durably ordered update log for one account. `pts` is the last cursor the
+/// client has applied; `nextPts` is the cursor to use for the next page when
+/// `hasMore` is true.
+pub async fn sync_difference(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<SyncDifferenceQuery>,
+) -> ApiResult<Json<Value>> {
+    let auth = auth_from_headers(&headers, &state.db.lock().unwrap(), &state.secret)?;
+    let requested = q.pts.unwrap_or(0).max(0);
+    let limit = q.limit.unwrap_or(200).clamp(1, 500);
+    let conn = state.events_db.lock().unwrap();
+    let current = crate::repo::ensure_sync_state(&conn, auth.id).map_err(|e| ApiError::internal(format!("sync state: {e}")))?;
+    let mut stmt = conn
+        .prepare("SELECT pts, payload FROM user_updates WHERE user_id = ?1 AND pts > ?2 ORDER BY pts ASC LIMIT ?3")
+        .map_err(|e| ApiError::internal(format!("sync query: {e}")))?;
+    let rows = stmt
+        .query_map(params![auth.id, requested, limit + 1], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
+        .map_err(|e| ApiError::internal(format!("sync query: {e}")))?;
+    let mut raw = Vec::new();
+    for row in rows {
+        raw.push(row.map_err(|e| ApiError::internal(format!("sync row: {e}")))?);
+    }
+    let has_more = raw.len() as i64 > limit;
+    raw.truncate(limit as usize);
+    let mut events = Vec::with_capacity(raw.len());
+    for (pts, payload) in &raw {
+        let mut value: Value = serde_json::from_str(payload).unwrap_or_else(|_| json!({ "type": "unknown", "data": {} }));
+        if let Some(obj) = value.as_object_mut() {
+            obj.insert("pts".into(), json!(pts));
+        }
+        events.push(value);
+    }
+    let next_pts = raw.last().map(|(pts, _)| *pts).unwrap_or(requested);
+    Ok(Json(json!({
+        "pts": current,
+        "nextPts": next_pts,
+        "date": now_ms() / 1000,
+        "hasMore": has_more,
+        "events": events,
+    })))
 }
 
 fn normalize_username_value(raw: &str) -> Result<String, ApiError> {
@@ -29,6 +89,47 @@ fn normalize_username_value(raw: &str) -> Result<String, ApiError> {
         return Err(ApiError::bad_request("username must be 3-32 chars: a-z, 0-9, _"));
     }
     Ok(username)
+}
+
+/// A ban/restriction only prevents viewing when it actually removes the view
+/// right. Read-only or send-only restrictions keep the user in the chat.
+fn is_view_banned(conn: &Connection, chat_id: i64, user_id: i64) -> rusqlite::Result<bool> {
+    let now = now_ms();
+    let stored: Option<(String, i64)> = conn
+        .query_row(
+            "SELECT rights, until FROM chat_bans WHERE chat_id = ?1 AND user_id = ?2",
+            params![chat_id, user_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    if let Some((raw, until)) = stored {
+        if until == 0 || until > now {
+            let rights = clean_rights(Some(&parse_rights(&raw)), BANNED_RIGHT_KEYS);
+            if rights.get("viewMessages").and_then(|v| v.as_bool()).unwrap_or(false) {
+                return Ok(true);
+            }
+        }
+    }
+    let rights = effective_banned_rights(conn, chat_id, user_id)?;
+    Ok(rights.get("viewMessages").and_then(|v| v.as_bool()).unwrap_or(false))
+}
+
+/// Members with the view-messages restriction must not receive chat data.
+fn ensure_member_can_view(conn: &Connection, chat_id: i64, user_id: i64) -> ApiResult<String> {
+    let role = member_role(conn, chat_id, user_id)?
+        .ok_or_else(|| ApiError::forbidden("not a member"))?;
+    if role != "owner" && role != "admin" && is_view_banned(conn, chat_id, user_id)? {
+        return Err(ApiError::forbidden("you cannot view this chat"));
+    }
+    Ok(role)
+}
+
+/// Public usernames only resolve while the chat has kept its public link active.
+fn has_public_username(conn: &Connection, chat_id: i64, username: Option<&str>) -> rusqlite::Result<bool> {
+    if username.unwrap_or("").is_empty() {
+        return Ok(false);
+    }
+    Ok(chat_settings(conn, chat_id)?.get("usernameActive").and_then(|v| v.as_bool()).unwrap_or(true))
 }
 
 fn normalize_email_value(raw: &str) -> Result<Option<String>, ApiError> {
@@ -560,27 +661,84 @@ pub async fn get_chat(
         .optional()?;
     let Some((kind, username)) = meta else { return Err(ApiError::not_found("chat not found")); };
     let role = member_role(&conn, id, auth.id)?;
-    if role.is_none() && !(kind == "channel" && username.as_deref().unwrap_or("").len() > 0) {
+    if role.is_none() && !(kind == "channel" && has_public_username(&conn, id, username.as_deref())?) {
         return Err(ApiError::forbidden("not a member of this chat"));
     }
+    let can_view_join_requests = role.is_some()
+        && (has_admin_right(&conn, id, auth.id, "inviteUsers")?
+            || has_admin_right(&conn, id, auth.id, "banUsers")?);
     let chat = chat_json(&conn, id, auth.id)?.ok_or_else(|| ApiError::not_found("chat not found"))?;
-    let mut stmt = conn.prepare(
-        "SELECT u.*, cm.role AS member_role, cm.joined_at AS member_joined_at, cm.last_read_id AS member_last_read_id \
-         FROM chat_members cm JOIN users u ON u.id = cm.user_id WHERE cm.chat_id = ?1 ORDER BY cm.joined_at",
-    )?;
-    let members: Vec<Value> = stmt
-        .query_map(params![id], |r| {
-            let user = user_json(r)?;
-            Ok(json!({
+    let mut members: Vec<Value> = Vec::new();
+    let mut bans: Vec<Value> = Vec::new();
+    let hide_members = chat["participantsHidden"].as_bool().unwrap_or(false)
+        && !matches!(role.as_deref(), Some("owner") | Some("admin"));
+    if role.is_some() && !hide_members {
+        let rows: Vec<(Value, String, i64, i64, String, String, i64, String)> = {
+            let mut stmt = conn.prepare(
+                "SELECT u.*, cm.role AS member_role, cm.joined_at AS member_joined_at, cm.last_read_id AS member_last_read_id, cm.admin_rights AS member_admin_rights, cm.banned_rights AS member_banned_rights, cm.ban_until AS member_ban_until, cm.rank AS member_rank FROM chat_members cm JOIN users u ON u.id = cm.user_id WHERE cm.chat_id = ?1 ORDER BY cm.joined_at",
+            )?;
+            let mapped = stmt.query_map(params![id], |r| {
+                Ok((
+                    user_json(r)?,
+                    r.get::<_, String>("member_role")?,
+                    r.get::<_, i64>("member_joined_at")?,
+                    r.get::<_, i64>("member_last_read_id")?,
+                    r.get::<_, String>("member_admin_rights")?,
+                    r.get::<_, String>("member_banned_rights")?,
+                    r.get::<_, i64>("member_ban_until")?,
+                    r.get::<_, String>("member_rank")?,
+                ))
+            })?;
+            mapped.filter_map(|x| x.ok()).collect()
+        };
+        for (user, mrole, joined_at, last_read_id, admin_raw, banned_raw, ban_until, rank) in rows {
+            let uid = user["id"].as_i64().unwrap_or(0);
+            let rights = if mrole == "owner" {
+                effective_admin_rights(&conn, id, uid)?
+            } else if mrole == "admin" {
+                clean_rights(Some(&parse_rights(&admin_raw)), ADMIN_RIGHT_KEYS)
+            } else {
+                json!({})
+            };
+            let banned_rights = clean_rights(Some(&parse_rights(&banned_raw)), BANNED_RIGHT_KEYS);
+            members.push(json!({
                 "user": user,
-                "role": r.get::<_, String>("member_role")?,
-                "joinedAt": r.get::<_, i64>("member_joined_at")?,
-                "lastReadId": r.get::<_, i64>("member_last_read_id")?
-            }))
-        })?
-        .filter_map(|x| x.ok())
-        .collect();
-    Ok(Json(json!({ "chat": chat, "members": members })))
+                "role": mrole,
+                "joinedAt": joined_at,
+                "lastReadId": last_read_id,
+                "rights": rights,
+                "bannedRights": if ban_until == 0 || ban_until > now_ms() { banned_rights } else { json!({}) },
+                "banUntil": if ban_until > now_ms() { ban_until } else { 0 },
+                "rank": rank
+            }));
+        }
+        if has_admin_right(&conn, id, auth.id, "banUsers")? {
+            let mut stmt = conn.prepare(
+                "SELECT u.*, b.rights, b.until, b.banned_by, b.banned_at FROM chat_bans b JOIN users u ON u.id = b.user_id WHERE b.chat_id = ?1 ORDER BY b.banned_at DESC",
+            )?;
+            let rows = stmt.query_map(params![id], |r| {
+                Ok(json!({
+                    "user": user_json(r)?,
+                    "rights": clean_rights(Some(&parse_rights(&r.get::<_, String>("rights")?)), BANNED_RIGHT_KEYS),
+                    "until": r.get::<_, i64>("until")?,
+                    "bannedBy": r.get::<_, i64>("banned_by")?,
+                    "bannedAt": r.get::<_, i64>("banned_at")?
+                }))
+            })?;
+            bans = rows.filter_map(|x| x.ok()).collect();
+        }
+    }
+    let mut join_requests = Vec::new();
+    if can_view_join_requests {
+        let mut stmt = conn.prepare(
+            "SELECT u.*, j.created_at AS request_created_at FROM chat_join_requests j JOIN users u ON u.id = j.user_id WHERE j.chat_id = ?1 ORDER BY j.created_at, j.user_id",
+        )?;
+        let rows = stmt.query_map(params![id], |r| {
+            Ok(json!({ "user": user_json(r)?, "createdAt": r.get::<_, i64>("request_created_at")? }))
+        })?;
+        join_requests = rows.filter_map(|x| x.ok()).collect();
+    }
+    Ok(Json(json!({ "chat": chat, "members": members, "bans": bans, "joinRequests": join_requests })))
 }
 
 #[derive(Deserialize)]
@@ -593,6 +751,7 @@ pub struct CreateChatReq {
     pub user_id: Option<i64>,
     #[serde(default)]
     pub member_ids: Vec<i64>,
+    pub forum: Option<bool>,
 }
 
 pub async fn create_chat(
@@ -678,8 +837,12 @@ pub async fn create_chat(
     };
 
     conn.execute(
-        "INSERT INTO chats (kind, title, username, about, owner_id, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
-        params![kind, title, username, about, auth.id, now],
+        "INSERT INTO chats (kind, title, username, about, owner_id, created_at, updated_at, settings) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7)",
+        params![kind, title, username, about, auth.id, now, {
+            let mut s = default_chat_settings();
+            s["forum"] = json!(kind == "group" && req.forum.unwrap_or(false));
+            s.to_string()
+        }],
     )
     .map_err(|e| {
         if e.to_string().contains("UNIQUE") {
@@ -733,14 +896,16 @@ pub async fn add_members(
 ) -> ApiResult<Json<Value>> {
     let conn = state.db.lock().unwrap();
     let auth = auth_from_headers(&headers, &conn, &state.secret)?;
-    let role = member_role(&conn, id, auth.id)?.ok_or_else(|| ApiError::forbidden("not a member"))?;
-    if role != "owner" && role != "admin" {
-        return Err(ApiError::forbidden("only owner/admin can add members"));
+    if !has_admin_right(&conn, id, auth.id, "inviteUsers")? {
+        return Err(ApiError::forbidden("you do not have permission to add members"));
     }
     let now = now_ms();
     let mut added = Vec::new();
     for uid in req.user_ids {
         if fetch_user(&conn, uid)?.is_none() {
+            continue;
+        }
+        if is_view_banned(&conn, id, uid)? {
             continue;
         }
         let changed = conn.execute(
@@ -771,11 +936,21 @@ pub async fn remove_member(
     let conn = state.db.lock().unwrap();
     let auth = auth_from_headers(&headers, &conn, &state.secret)?;
     let my_role = member_role(&conn, id, auth.id)?.ok_or_else(|| ApiError::forbidden("not a member"))?;
-    if uid != auth.id && my_role != "owner" && my_role != "admin" {
-        return Err(ApiError::forbidden("only owner/admin can remove other members"));
-    }
-    if uid == auth.id && my_role == "owner" {
-        return Err(ApiError::bad_request("owner cannot leave before transferring ownership"));
+    let target_role = member_role(&conn, id, uid)?.ok_or_else(|| ApiError::not_found("member not found"))?;
+    if uid == auth.id {
+        if my_role == "owner" {
+            return Err(ApiError::bad_request("owner cannot leave before transferring ownership"));
+        }
+    } else {
+        if !has_admin_right(&conn, id, auth.id, "banUsers")? {
+            return Err(ApiError::forbidden("you do not have permission to remove members"));
+        }
+        if target_role == "owner" {
+            return Err(ApiError::forbidden("the chat owner cannot be removed"));
+        }
+        if target_role == "admin" && my_role != "owner" {
+            return Err(ApiError::forbidden("only the owner can remove an administrator"));
+        }
     }
     let old_members = member_ids(&conn, id)?;
     conn.execute("DELETE FROM chat_members WHERE chat_id = ?1 AND user_id = ?2", params![id, uid])?;
@@ -800,17 +975,45 @@ pub async fn join_channel(
     let conn = state.db.lock().unwrap();
     let auth = auth_from_headers(&headers, &conn, &state.secret)?;
     let username = req.username.trim().trim_start_matches('@').to_ascii_lowercase();
-    let cid: Option<i64> = conn
+    let target: Option<(i64, Option<String>)> = conn
         .query_row(
-            "SELECT id FROM chats WHERE kind = 'channel' AND username = ?1",
+            "SELECT id, username FROM chats WHERE kind = 'channel' AND username = ?1",
             params![username],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
-    let Some(cid) = cid else { return Err(ApiError::not_found("channel not found")); };
+    let Some((cid, stored_username)) = target else { return Err(ApiError::not_found("channel not found")); };
+    if !has_public_username(&conn, cid, stored_username.as_deref())? {
+        return Err(ApiError::not_found("channel not found"));
+    }
+    let now = now_ms();
+    if is_view_banned(&conn, cid, auth.id)? {
+        return Err(ApiError::forbidden("you are banned from this channel"));
+    }
+    if member_role(&conn, cid, auth.id)?.is_none() {
+        let settings = chat_settings(&conn, cid)?;
+        if settings["joinByRequest"].as_bool().unwrap_or(false) {
+            conn.execute(
+                "INSERT OR IGNORE INTO chat_join_requests (chat_id, user_id, created_at) VALUES (?1, ?2, ?3)",
+                params![cid, auth.id, now],
+            )?;
+            let admins: Vec<i64> = member_ids(&conn, cid)?
+                .into_iter()
+                .filter(|uid| {
+                    has_admin_right(&conn, cid, *uid, "inviteUsers").unwrap_or(false)
+                        || has_admin_right(&conn, cid, *uid, "banUsers").unwrap_or(false)
+                })
+                .collect();
+            state.emit(
+                admins,
+                json!({ "type": "joinRequest.update", "data": { "chatId": cid, "userId": auth.id } }),
+            );
+            return Ok(Json(json!({ "ok": true, "pending": true, "chatId": cid, "chat": null })));
+        }
+    }
     conn.execute(
         "INSERT OR IGNORE INTO chat_members (chat_id, user_id, role, joined_at) VALUES (?1, ?2, 'member', ?3)",
-        params![cid, auth.id, now_ms()],
+        params![cid, auth.id, now],
     )?;
     let all = member_ids(&conn, cid)?;
     let chat = chat_json(&conn, cid, auth.id)?;
@@ -819,6 +1022,74 @@ pub async fn join_channel(
         state.emit(all, json!({ "type": "member.update", "data": { "chatId": cid } }));
     }
     Ok(Json(json!({ "ok": true, "chatId": cid, "chat": chat })))
+}
+
+#[derive(Deserialize)]
+pub struct JoinRequestAction {
+    #[serde(default)]
+    pub approve: bool,
+}
+
+/// Approve or dismiss a pending join request. Approving adds the user with the
+/// normal member role; dismissing only removes the request.
+pub async fn decide_join_request(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((id, uid)): Path<(i64, i64)>,
+    Json(req): Json<JoinRequestAction>,
+) -> ApiResult<Json<Value>> {
+    let conn = state.db.lock().unwrap();
+    let auth = auth_from_headers(&headers, &conn, &state.secret)?;
+    let role = member_role(&conn, id, auth.id)?.ok_or_else(|| ApiError::forbidden("not a member"))?;
+    if role != "owner"
+        && !has_admin_right(&conn, id, auth.id, "inviteUsers")?
+        && !has_admin_right(&conn, id, auth.id, "banUsers")?
+    {
+        return Err(ApiError::forbidden("you do not have permission to manage join requests"));
+    }
+    let pending: Option<i64> = conn
+        .query_row(
+            "SELECT created_at FROM chat_join_requests WHERE chat_id = ?1 AND user_id = ?2",
+            params![id, uid],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if pending.is_none() {
+        return Err(ApiError::not_found("join request not found"));
+    }
+    if req.approve && is_view_banned(&conn, id, uid)? {
+        return Err(ApiError::forbidden("this user is banned from the chat"));
+    }
+    let now = now_ms();
+    conn.execute("DELETE FROM chat_join_requests WHERE chat_id = ?1 AND user_id = ?2", params![id, uid])?;
+    let mut chat = Value::Null;
+    if req.approve {
+        conn.execute(
+            "INSERT OR IGNORE INTO chat_members (chat_id, user_id, role, joined_at) VALUES (?1, ?2, 'member', ?3)",
+            params![id, uid, now],
+        )?;
+        let members = member_ids(&conn, id)?;
+        if let Some(c) = chat_json(&conn, id, uid)? {
+            chat = c.clone();
+            state.emit(vec![uid], json!({ "type": "chat.new", "data": { "chat": c } }));
+        }
+        state.emit(members, json!({ "type": "member.update", "data": { "chatId": id } }));
+        write_audit_log(&conn, Some(auth.id), "chat.joinRequest.approve", &format!("{id}:{uid}"));
+    } else {
+        write_audit_log(&conn, Some(auth.id), "chat.joinRequest.dismiss", &format!("{id}:{uid}"));
+    }
+    let admins: Vec<i64> = member_ids(&conn, id)?
+        .into_iter()
+        .filter(|member| {
+            has_admin_right(&conn, id, *member, "inviteUsers").unwrap_or(false)
+                || has_admin_right(&conn, id, *member, "banUsers").unwrap_or(false)
+        })
+        .collect();
+    state.emit(
+        admins,
+        json!({ "type": "joinRequest.update", "data": { "chatId": id, "userId": uid } }),
+    );
+    Ok(Json(json!({ "ok": true, "approved": req.approve, "chatId": id, "userId": uid, "chat": chat })))
 }
 
 #[derive(Deserialize)]
@@ -848,9 +1119,8 @@ pub async fn update_chat(
     if kind == "dm" {
         return Err(ApiError::bad_request("dm cannot be edited"));
     }
-    let role = member_role(&conn, id, auth.id)?.ok_or_else(|| ApiError::forbidden("not a member"))?;
-    if role != "owner" && role != "admin" {
-        return Err(ApiError::forbidden("only owner/admin can edit chat info"));
+    if !has_admin_right(&conn, id, auth.id, "changeInfo")? {
+        return Err(ApiError::forbidden("you do not have permission to edit chat info"));
     }
     let title = match req.title {
         Some(t) => {
@@ -932,6 +1202,8 @@ pub async fn delete_chat(
 pub struct SetAdminReq {
     pub admin: Option<bool>,
     pub role: Option<String>,
+    pub rights: Option<Value>,
+    pub rank: Option<String>,
 }
 
 pub async fn set_admin(
@@ -943,23 +1215,49 @@ pub async fn set_admin(
     let conn = state.db.lock().unwrap();
     let auth = auth_from_headers(&headers, &conn, &state.secret)?;
     let my_role = member_role(&conn, id, auth.id)?.ok_or_else(|| ApiError::forbidden("not a member"))?;
-    if my_role != "owner" {
-        return Err(ApiError::forbidden("only owner can manage admins"));
+    if my_role != "owner" && !has_admin_right(&conn, id, auth.id, "addAdmins")? {
+        return Err(ApiError::forbidden("you do not have permission to manage admins"));
     }
     let target_role = member_role(&conn, id, uid)?.ok_or_else(|| ApiError::not_found("member not found"))?;
     if target_role == "owner" || uid == auth.id {
         return Err(ApiError::bad_request("owner role cannot be changed"));
     }
+    if req.role.as_deref() == Some("owner") {
+        return Err(ApiError::bad_request("use transfer-owner to transfer ownership"));
+    }
+    if my_role != "owner" && (target_role == "admin" || req.rank.is_some()) {
+        return Err(ApiError::forbidden("only the owner can modify administrators"));
+    }
     let make_admin = req.admin.unwrap_or_else(|| req.role.as_deref() == Some("admin"));
     let new_role = if make_admin { "admin" } else { "member" };
+    let rights = if make_admin {
+        let wanted = match &req.rights {
+            Some(v) => clean_rights(Some(v), ADMIN_RIGHT_KEYS),
+            None => default_admin_rights(),
+        };
+        if my_role != "owner" {
+            let mine = effective_admin_rights(&conn, id, auth.id)?;
+            if let Some(obj) = wanted.as_object() {
+                for key in obj.keys() {
+                    if !mine.get(key).and_then(|v| v.as_bool()).unwrap_or(false) {
+                        return Err(ApiError::forbidden("you cannot grant permissions you do not have"));
+                    }
+                }
+            }
+        }
+        wanted
+    } else {
+        json!({})
+    };
+    let rank: String = req.rank.unwrap_or_default().trim().chars().take(16).collect();
     conn.execute(
-        "UPDATE chat_members SET role = ?1 WHERE chat_id = ?2 AND user_id = ?3",
-        params![new_role, id, uid],
+        "UPDATE chat_members SET role = ?1, admin_rights = ?2, rank = ?3 WHERE chat_id = ?4 AND user_id = ?5",
+        params![new_role, rights.to_string(), rank, id, uid],
     )?;
-    write_audit_log(&conn, Some(auth.id), "chat.admin", &format!("{id}:{uid}:{new_role}"));
+    write_audit_log(&conn, Some(auth.id), "chat.admin", &format!("{id}:{uid}:{new_role}:{rights}"));
     let all = member_ids(&conn, id)?;
-    state.emit(all, json!({ "type": "member.update", "data": { "chatId": id, "admin": uid, "role": new_role } }));
-    Ok(Json(json!({ "ok": true, "role": new_role })))
+    state.emit(all, json!({ "type": "member.update", "data": { "chatId": id, "admin": uid, "role": new_role, "rights": rights, "rank": rank } }));
+    Ok(Json(json!({ "ok": true, "role": new_role, "rights": rights, "rank": rank })))
 }
 
 #[derive(Deserialize)]
@@ -994,6 +1292,13 @@ pub async fn search_channels(
     }
     let mut chats = Vec::new();
     for cid in ids {
+        let username: Option<String> = conn
+            .query_row("SELECT username FROM chats WHERE id = ?1", params![cid], |r| r.get(0))
+            .optional()?
+            .flatten();
+        if !has_public_username(&conn, cid, username.as_deref())? {
+            continue;
+        }
         if let Some(c) = chat_json(&conn, cid, auth.id)? {
             chats.push(c);
         }
@@ -1028,12 +1333,15 @@ pub async fn mark_read(
          WHERE chat_id = ?2 AND user_id = ?3",
         params![target, id, auth.id, read_at],
     )?;
+    let actual_read: i64 = conn
+        .query_row("SELECT last_read_id FROM chat_members WHERE chat_id = ?1 AND user_id = ?2", params![id, auth.id], |r| r.get(0))
+        .unwrap_or(target);
     let members = member_ids(&conn, id)?;
     state.emit(
         members,
-        json!({ "type": "read.update", "data": { "chatId": id, "userId": auth.id, "lastReadId": target } }),
+        json!({ "type": "read.update", "data": { "chatId": id, "userId": auth.id, "lastReadId": actual_read } }),
     );
-    Ok(Json(json!({ "ok": true, "lastReadId": target })))
+    Ok(Json(json!({ "ok": true, "lastReadId": actual_read })))
 }
 
 pub async fn typing(
@@ -1069,7 +1377,7 @@ pub async fn list_messages(
 ) -> ApiResult<Json<Value>> {
     let conn = state.db.lock().unwrap();
     let auth = auth_from_headers(&headers, &conn, &state.secret)?;
-    member_role(&conn, id, auth.id)?.ok_or_else(|| ApiError::forbidden("not a member"))?;
+    ensure_member_can_view(&conn, id, auth.id)?;
     let limit = q.limit.unwrap_or(50).clamp(1, 100);
     let _ = conn.execute("DELETE FROM messages WHERE expires_at IS NOT NULL AND expires_at <= ?1", params![now_ms()]);
     let total: i64 = conn.query_row(
@@ -1148,10 +1456,10 @@ pub async fn send_message(
 ) -> ApiResult<(StatusCode, Json<Value>)> {
     let conn = state.db.lock().unwrap();
     let auth = auth_from_headers(&headers, &conn, &state.secret)?;
-    let role = member_role(&conn, id, auth.id)?.ok_or_else(|| ApiError::forbidden("not a member"))?;
+    let role = ensure_member_can_view(&conn, id, auth.id)?;
     let kind: String = conn.query_row("SELECT kind FROM chats WHERE id = ?1", params![id], |r| r.get(0))?;
-    if kind == "channel" && role != "owner" && role != "admin" {
-        return Err(ApiError::forbidden("only channel admins can post"));
+    if kind == "channel" && role != "owner" && !has_admin_right(&conn, id, auth.id, "postMessages")? {
+        return Err(ApiError::forbidden("you do not have permission to post in this channel"));
     }
     let text = req.text.unwrap_or_default();
     if text.len() > 100_000 {
@@ -1163,6 +1471,44 @@ pub async fn send_message(
     }
     if text.trim().is_empty() && req.media_id.is_none() {
         return Err(ApiError::bad_request("text or mediaId is required"));
+    }
+    if kind != "dm" && role == "member" {
+        let banned = effective_banned_rights(&conn, id, auth.id)?;
+        let flag = |k: &str| banned.get(k).and_then(|v| v.as_bool()).unwrap_or(false);
+        let denied = if flag("sendMessages") {
+            true
+        } else if req.media_id.is_none() {
+            flag("sendPlain")
+        } else {
+            flag("sendMedia")
+                || match msg_type.as_str() {
+                    "photo" => flag("sendPhotos"),
+                    "video" => flag("sendVideos"),
+                    "voice" => flag("sendVoices"),
+                    "video_note" => flag("sendRoundvideos"),
+                    "gif" => flag("sendGifs"),
+                    "file" => flag("sendDocs"),
+                    _ => false,
+                }
+        };
+        if denied {
+            return Err(ApiError::forbidden("you are not allowed to send this type of message in this chat"));
+        }
+        let slow = chat_settings(&conn, id)?.get("slowMode").and_then(|v| v.as_i64()).unwrap_or(0);
+        if slow > 0 {
+            let last: i64 = conn
+                .query_row(
+                    "SELECT COALESCE(MAX(created_at), 0) FROM messages WHERE chat_id = ?1 AND sender_id = ?2 AND deleted_at IS NULL",
+                    params![id, auth.id],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            let now = now_ms();
+            if last > 0 && now - last < slow * 1000 {
+                let wait = ((slow * 1000 - (now - last)) / 1000).max(1);
+                return Err(ApiError::bad_request(format!("slow mode: please wait {wait}s before sending again")));
+            }
+        }
     }
     if let Some(mid) = req.reply_to_id {
         let exists: Option<i64> = conn
@@ -1238,10 +1584,18 @@ pub async fn set_chat_ttl(
 ) -> ApiResult<Json<Value>> {
     let conn = state.db.lock().unwrap();
     let auth = auth_from_headers(&headers, &conn, &state.secret)?;
-    member_role(&conn, id, auth.id)?.ok_or_else(|| ApiError::forbidden("not a member"))?;
+    let role = member_role(&conn, id, auth.id)?.ok_or_else(|| ApiError::forbidden("not a member"))?;
+    if role != "owner" && !has_admin_right(&conn, id, auth.id, "changeInfo")? {
+        return Err(ApiError::forbidden("you do not have permission to change the auto-delete timer"));
+    }
     let period = req.period.clamp(0, 366 * 24 * 3600);
     conn.execute("UPDATE chats SET ttl_period = ?1, updated_at = ?2 WHERE id = ?3", params![period, now_ms(), id])?;
     let chat = chat_json(&conn, id, auth.id)?.ok_or_else(|| ApiError::not_found("chat not found"))?;
+    for uid in member_ids(&conn, id)? {
+        if let Some(c) = chat_json(&conn, id, uid)? {
+            state.emit(vec![uid], json!({ "type": "chat.update", "data": { "chat": c } }));
+        }
+    }
     Ok(Json(chat))
 }
 
@@ -1260,9 +1614,7 @@ pub async fn get_message(
     let msg = message_json(&conn, mid, false)?
         .ok_or_else(|| ApiError::not_found("message not found"))?;
     let chat_id = msg.get("chatId").and_then(|v| v.as_i64()).unwrap_or(0);
-    if member_role(&conn, chat_id, auth.id)?.is_none() {
-        return Err(ApiError::forbidden("not a member"));
-    }
+    ensure_member_can_view(&conn, chat_id, auth.id)?;
     Ok(Json(msg))
 }
 
@@ -1287,8 +1639,9 @@ pub async fn edit_message(
     if deleted_at.is_some() {
         return Err(ApiError::bad_request("message was deleted"));
     }
-    if sender_id != auth.id {
-        return Err(ApiError::forbidden("only the sender can edit"));
+    member_role(&conn, chat_id, auth.id)?.ok_or_else(|| ApiError::forbidden("not a member"))?;
+    if sender_id != auth.id && !has_admin_right(&conn, chat_id, auth.id, "editMessages")? {
+        return Err(ApiError::forbidden("you do not have permission to edit this message"));
     }
     let text = req.text;
     if text.trim().is_empty() || text.len() > 100_000 {
@@ -1330,9 +1683,9 @@ pub async fn delete_message(
     if deleted_at.is_some() {
         return Ok(Json(json!({ "ok": true })));
     }
-    let role = member_role(&conn, chat_id, auth.id)?.ok_or_else(|| ApiError::forbidden("not a member"))?;
-    if sender_id != auth.id && role != "owner" && role != "admin" {
-        return Err(ApiError::forbidden("cannot delete this message"));
+    member_role(&conn, chat_id, auth.id)?.ok_or_else(|| ApiError::forbidden("not a member"))?;
+    if sender_id != auth.id && !has_admin_right(&conn, chat_id, auth.id, "deleteMessages")? {
+        return Err(ApiError::forbidden("you do not have permission to delete this message"));
     }
     let keep: i64 = conn.query_row("SELECT delete_keep_original FROM audit_settings WHERE id = 1", [], |r| r.get(0))?;
     let now = now_ms();
@@ -1587,10 +1940,40 @@ fn percent_decode(s: &str) -> String {
 
 pub async fn download_media(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Path(id): Path<i64>,
 ) -> ApiResult<Response> {
     let (filename, mime, path): (String, String, String) = {
         let conn = state.db.lock().unwrap();
+        let auth = auth_from_headers(&headers, &conn, &state.secret)?;
+        let owner_id: Option<i64> = conn
+            .query_row("SELECT owner_id FROM media WHERE id = ?1", params![id], |r| r.get(0))
+            .optional()?;
+        let Some(owner_id) = owner_id else {
+            return Err(ApiError::not_found("media not found"));
+        };
+        let mut allowed = owner_id == auth.id;
+        if !allowed {
+            let avatar: Option<i64> = conn
+                .query_row("SELECT 1 FROM users WHERE avatar_media_id = ?1 LIMIT 1", params![id], |r| r.get(0))
+                .optional()?;
+            allowed = avatar.is_some();
+        }
+        if !allowed {
+            let in_chat: Option<(i64, i64)> = conn
+                .query_row(
+                    "SELECT m.chat_id, m.id FROM messages m JOIN chat_members cm ON cm.chat_id = m.chat_id AND cm.user_id = ?1 WHERE m.deleted_at IS NULL AND (m.expires_at IS NULL OR m.expires_at > ?2) AND (m.media_id = ?3 OR m.video_media_id = ?3) LIMIT 1",
+                    params![auth.id, now_ms(), id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            if let Some((chat_id, _)) = in_chat {
+                allowed = ensure_member_can_view(&conn, chat_id, auth.id).is_ok();
+            }
+        }
+        if !allowed {
+            return Err(ApiError::forbidden("you do not have access to this media"));
+        }
         conn.query_row(
             "SELECT filename, mime, path FROM media WHERE id = ?1",
             params![id],
@@ -1623,6 +2006,270 @@ fn url_encode(s: &str) -> String {
         }
     }
     out
+}
+
+pub async fn update_chat_settings(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Json(patch): Json<serde_json::Map<String, Value>>,
+) -> ApiResult<Json<Value>> {
+    let conn = state.db.lock().unwrap();
+    let auth = auth_from_headers(&headers, &conn, &state.secret)?;
+    let kind: String = conn
+        .query_row("SELECT kind FROM chats WHERE id = ?1", params![id], |r| r.get(0))
+        .optional()?
+        .ok_or_else(|| ApiError::not_found("chat not found"))?;
+    if kind == "dm" {
+        return Err(ApiError::bad_request("dm has no group settings"));
+    }
+    member_role(&conn, id, auth.id)?.ok_or_else(|| ApiError::forbidden("not a member"))?;
+    if !has_admin_right(&conn, id, auth.id, "changeInfo")? {
+        return Err(ApiError::forbidden("you do not have permission to change chat settings"));
+    }
+    let mut settings = chat_settings(&conn, id)?;
+    for (key, value) in &patch {
+        match key.as_str() {
+            "slowMode" => {
+                let n = value.as_i64().ok_or_else(|| ApiError::bad_request("slowMode must be a number"))?;
+                if !(0..=86400).contains(&n) {
+                    return Err(ApiError::bad_request("slowMode must be between 0 and 86400 seconds"));
+                }
+                settings["slowMode"] = json!(n);
+            }
+            "participantsHidden" | "joinToSend" | "joinByRequest" | "signatures" | "noForwards" | "usernameActive" => {
+                let b = value.as_bool().ok_or_else(|| ApiError::bad_request(format!("{key} must be a boolean")))?;
+                settings[key.as_str()] = json!(b);
+            }
+            "reactionsMode" => {
+                let m = value.as_str().unwrap_or("");
+                if !["all", "none", "some"].contains(&m) {
+                    return Err(ApiError::bad_request("reactionsMode must be all, none or some"));
+                }
+                settings["reactionsMode"] = json!(m);
+            }
+            "availableReactions" => {
+                let arr = value.as_array().ok_or_else(|| ApiError::bad_request("availableReactions must be an array"))?;
+                if arr.len() > 64 {
+                    return Err(ApiError::bad_request("too many available reactions"));
+                }
+                for item in arr {
+                    if item.as_str().map(|s| s.is_empty() || s.chars().count() > 64).unwrap_or(true) {
+                        return Err(ApiError::bad_request("invalid reaction in availableReactions"));
+                    }
+                }
+                settings["availableReactions"] = json!(arr);
+            }
+            "defaultBannedRights" => {
+                if !value.is_object() && !value.is_null() {
+                    return Err(ApiError::bad_request("defaultBannedRights must be an object"));
+                }
+                settings["defaultBannedRights"] = if value.is_null() {
+                    json!({})
+                } else {
+                    clean_rights(Some(value), BANNED_RIGHT_KEYS)
+                };
+            }
+            "wallpaper" => {
+                if !(value.is_null() || value.is_object() || value.is_string()) {
+                    return Err(ApiError::bad_request("wallpaper must be an object, string or null"));
+                }
+                settings["wallpaper"] = value.clone();
+            }
+            "forum" => {
+                let b = value.as_bool().ok_or_else(|| ApiError::bad_request("forum must be a boolean"))?;
+                if kind != "group" {
+                    return Err(ApiError::bad_request("forum mode is only available for groups"));
+                }
+                settings["forum"] = json!(b);
+            }
+            "color" => {
+                let n = value.as_i64().ok_or_else(|| ApiError::bad_request("color must be a number"))?;
+                if !(0..=0xFFFFFF).contains(&n) {
+                    return Err(ApiError::bad_request("invalid color"));
+                }
+                settings["color"] = json!(n);
+            }
+            "emojiStatusDocumentId" | "emojiStatusUntil" | "discussionChatId" => {
+                let n = value.as_i64().ok_or_else(|| ApiError::bad_request(format!("{key} must be a number")))?;
+                if n < 0 {
+                    return Err(ApiError::bad_request(format!("{key} cannot be negative")));
+                }
+                settings[key.as_str()] = json!(n);
+            }
+            "location" => {
+                let s = value.as_str().ok_or_else(|| ApiError::bad_request("location must be a string"))?;
+                if s.chars().count() > 255 {
+                    return Err(ApiError::bad_request("location is too long"));
+                }
+                settings["location"] = json!(s);
+            }
+            _ => return Err(ApiError::bad_request(format!("unsupported chat setting: {key}"))),
+        }
+    }
+    save_chat_settings(&conn, id, &settings)?;
+    write_audit_log(&conn, Some(auth.id), "chat.settings", &format!("{id}:{patch:?}"));
+    let members = member_ids(&conn, id)?;
+    for uid in &members {
+        if let Some(c) = chat_json(&conn, id, *uid)? {
+            state.emit(vec![*uid], json!({ "type": "chat.update", "data": { "chat": c } }));
+        }
+    }
+    let chat = chat_json(&conn, id, auth.id)?.ok_or_else(|| ApiError::internal("chat disappeared"))?;
+    Ok(Json(json!({ "chat": chat })))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetBannedReq {
+    #[serde(default)]
+    pub rights: Value,
+    pub until_date: Option<i64>,
+}
+
+pub async fn set_banned(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((id, uid)): Path<(i64, i64)>,
+    Json(req): Json<SetBannedReq>,
+) -> ApiResult<Json<Value>> {
+    let conn = state.db.lock().unwrap();
+    let auth = auth_from_headers(&headers, &conn, &state.secret)?;
+    let kind: String = conn
+        .query_row("SELECT kind FROM chats WHERE id = ?1", params![id], |r| r.get(0))
+        .optional()?
+        .ok_or_else(|| ApiError::not_found("chat not found"))?;
+    if kind == "dm" {
+        return Err(ApiError::bad_request("dm members cannot be banned"));
+    }
+    member_role(&conn, id, auth.id)?.ok_or_else(|| ApiError::forbidden("not a member"))?;
+    if !has_admin_right(&conn, id, auth.id, "banUsers")? {
+        return Err(ApiError::forbidden("you do not have permission to ban or restrict members"));
+    }
+    if uid == auth.id {
+        return Err(ApiError::bad_request("you cannot ban yourself; use leave instead"));
+    }
+    let target_role = member_role(&conn, id, uid)?;
+    let existing_ban: Option<(String, i64)> = conn
+        .query_row("SELECT rights, until FROM chat_bans WHERE chat_id = ?1 AND user_id = ?2", params![id, uid], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?;
+    if target_role.is_none() && existing_ban.is_none() {
+        return Err(ApiError::not_found("member not found"));
+    }
+    if target_role.as_deref() == Some("owner") {
+        return Err(ApiError::forbidden("the chat owner cannot be restricted"));
+    }
+    if target_role.as_deref() == Some("admin") {
+        return Err(ApiError::forbidden("demote the administrator before restricting them"));
+    }
+    let rights = clean_rights(Some(&req.rights), BANNED_RIGHT_KEYS);
+    let now = now_ms();
+    let mut until_ms = req.until_date.unwrap_or(0).max(0);
+    if until_ms > 0 && until_ms < 1_000_000_000_000 {
+        until_ms *= 1000;
+    }
+    let expired = until_ms > 0 && until_ms <= now;
+    let effective_rights = if expired { json!({}) } else { rights };
+    let kicked = effective_rights.get("viewMessages").and_then(|v| v.as_bool()).unwrap_or(false);
+    let all = member_ids(&conn, id)?;
+    if kicked {
+        conn.execute("DELETE FROM chat_members WHERE chat_id = ?1 AND user_id = ?2", params![id, uid])?;
+        conn.execute(
+            "INSERT INTO chat_bans (chat_id, user_id, rights, until, banned_by, banned_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT(chat_id, user_id) DO UPDATE SET rights = excluded.rights, until = excluded.until, banned_by = excluded.banned_by, banned_at = excluded.banned_at",
+            params![id, uid, effective_rights.to_string(), until_ms, auth.id, now],
+        )?;
+        write_audit_log(&conn, Some(auth.id), "chat.ban", &format!("{id}:{uid}:{effective_rights}"));
+        let remaining: Vec<i64> = all.into_iter().filter(|u| *u != uid).collect();
+        state.emit(remaining, json!({ "type": "member.update", "data": { "chatId": id, "removed": [uid], "banned": uid } }));
+        state.emit(vec![uid], json!({ "type": "chat.deleted", "data": { "chatId": id } }));
+        return Ok(Json(json!({ "ok": true, "userId": uid, "rights": effective_rights, "banned": true, "untilDate": until_ms / 1000, "kicked": true })));
+    }
+    let has_restrictions = effective_rights.as_object().map(|o| !o.is_empty()).unwrap_or(false);
+    if target_role.is_some() {
+        if has_restrictions {
+            conn.execute(
+                "UPDATE chat_members SET banned_rights = ?1, ban_until = ?2 WHERE chat_id = ?3 AND user_id = ?4",
+                params![effective_rights.to_string(), until_ms, id, uid],
+            )?;
+        } else {
+            conn.execute(
+                "UPDATE chat_members SET banned_rights = '{}', ban_until = 0 WHERE chat_id = ?1 AND user_id = ?2",
+                params![id, uid],
+            )?;
+        }
+        conn.execute("DELETE FROM chat_bans WHERE chat_id = ?1 AND user_id = ?2", params![id, uid])?;
+        write_audit_log(&conn, Some(auth.id), "chat.restrict", &format!("{id}:{uid}:{effective_rights}"));
+        state.emit(
+            all,
+            json!({ "type": "member.update", "data": { "chatId": id, "restricted": uid, "role": target_role, "bannedRights": effective_rights, "banUntil": if has_restrictions { until_ms } else { 0 } } }),
+        );
+        return Ok(Json(json!({ "ok": true, "userId": uid, "rights": effective_rights, "banned": has_restrictions, "untilDate": until_ms / 1000, "kicked": false })));
+    }
+    if has_restrictions {
+        conn.execute(
+            "INSERT INTO chat_bans (chat_id, user_id, rights, until, banned_by, banned_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT(chat_id, user_id) DO UPDATE SET rights = excluded.rights, until = excluded.until, banned_by = excluded.banned_by, banned_at = excluded.banned_at",
+            params![id, uid, effective_rights.to_string(), until_ms, auth.id, now],
+        )?;
+    } else {
+        conn.execute("DELETE FROM chat_bans WHERE chat_id = ?1 AND user_id = ?2", params![id, uid])?;
+    }
+    write_audit_log(&conn, Some(auth.id), "chat.ban", &format!("{id}:{uid}:{effective_rights}"));
+    state.emit(
+        all,
+        json!({ "type": "member.update", "data": { "chatId": id, "restricted": uid, "bannedRights": effective_rights, "banUntil": if has_restrictions { until_ms } else { 0 }, "unbanned": !has_restrictions } }),
+    );
+    Ok(Json(json!({ "ok": true, "userId": uid, "rights": effective_rights, "banned": has_restrictions, "untilDate": until_ms / 1000, "kicked": false })))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TransferOwnerReq {
+    pub user_id: i64,
+}
+
+pub async fn transfer_owner(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Json(req): Json<TransferOwnerReq>,
+) -> ApiResult<Json<Value>> {
+    let conn = state.db.lock().unwrap();
+    let auth = auth_from_headers(&headers, &conn, &state.secret)?;
+    let (kind, owner_id): (String, i64) = conn
+        .query_row("SELECT kind, owner_id FROM chats WHERE id = ?1", params![id], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?
+        .ok_or_else(|| ApiError::not_found("chat not found"))?;
+    if kind == "dm" {
+        return Err(ApiError::bad_request("dm has no owner"));
+    }
+    if owner_id != auth.id {
+        return Err(ApiError::forbidden("only the current owner can transfer ownership"));
+    }
+    let new_owner = req.user_id;
+    if new_owner == auth.id || member_role(&conn, id, new_owner)?.is_none() {
+        return Err(ApiError::bad_request("new owner must be another member of this chat"));
+    }
+    let old_rights = effective_admin_rights(&conn, id, auth.id)?;
+    let now = now_ms();
+    conn.execute(
+        "UPDATE chat_members SET role = 'admin', admin_rights = ?1 WHERE chat_id = ?2 AND user_id = ?3",
+        params![old_rights.to_string(), id, auth.id],
+    )?;
+    conn.execute(
+        "UPDATE chat_members SET role = 'owner', admin_rights = '{}', banned_rights = '{}', ban_until = 0 WHERE chat_id = ?1 AND user_id = ?2",
+        params![id, new_owner],
+    )?;
+    conn.execute("UPDATE chats SET owner_id = ?1, updated_at = ?2 WHERE id = ?3", params![new_owner, now, id])?;
+    write_audit_log(&conn, Some(auth.id), "chat.transfer_owner", &format!("{id}:{new_owner}"));
+    let all = member_ids(&conn, id)?;
+    state.emit(all.clone(), json!({ "type": "member.update", "data": { "chatId": id, "ownerId": new_owner, "oldOwnerId": auth.id } }));
+    for uid in &all {
+        if let Some(c) = chat_json(&conn, id, *uid)? {
+            state.emit(vec![*uid], json!({ "type": "chat.update", "data": { "chat": c } }));
+        }
+    }
+    let chat = chat_json(&conn, id, auth.id)?.ok_or_else(|| ApiError::internal("chat disappeared"))?;
+    Ok(Json(json!({ "ok": true, "chat": chat })))
 }
 
 pub fn ensure_member(conn: &Connection, chat_id: i64, user_id: i64) -> ApiResult<String> {
@@ -1659,10 +2306,34 @@ pub async fn set_reaction(
     if deleted_at.is_some() {
         return Err(ApiError::bad_request("message was deleted"));
     }
-    member_role(&conn, chat_id, auth.id)?.ok_or_else(|| ApiError::forbidden("not a member"))?;
+    let role = member_role(&conn, chat_id, auth.id)?.ok_or_else(|| ApiError::forbidden("not a member"))?;
     let reaction = req.reaction.unwrap_or_default().trim().to_string();
     if reaction.chars().count() > 32 {
         return Err(ApiError::bad_request("reaction too long"));
+    }
+    let chat_kind: String = conn.query_row("SELECT kind FROM chats WHERE id = ?1", params![chat_id], |r| r.get(0))?;
+    if chat_kind != "dm" && role == "member" {
+        let settings = chat_settings(&conn, chat_id)?;
+        if settings["reactionsMode"].as_str() == Some("none") {
+            return Err(ApiError::forbidden("reactions are disabled in this chat"));
+        }
+        if !reaction.is_empty() && settings["reactionsMode"].as_str() == Some("some") {
+            let allowed = settings["availableReactions"]
+                .as_array()
+                .map(|a| a.iter().any(|v| v.as_str() == Some(reaction.as_str())))
+                .unwrap_or(false);
+            if !allowed {
+                return Err(ApiError::bad_request("this reaction is not allowed in this chat"));
+            }
+        }
+        if !reaction.is_empty()
+            && effective_banned_rights(&conn, chat_id, auth.id)?
+                .get("sendReactions")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+        {
+            return Err(ApiError::forbidden("you are not allowed to send reactions in this chat"));
+        }
     }
     if reaction.is_empty() {
         conn.execute(
@@ -1711,10 +2382,10 @@ pub async fn set_pin(
     if deleted_at.is_some() {
         return Err(ApiError::bad_request("message was deleted"));
     }
-    let role = member_role(&conn, chat_id, auth.id)?.ok_or_else(|| ApiError::forbidden("not a member"))?;
+    member_role(&conn, chat_id, auth.id)?.ok_or_else(|| ApiError::forbidden("not a member"))?;
     let kind: String = conn.query_row("SELECT kind FROM chats WHERE id = ?1", params![chat_id], |r| r.get(0))?;
-    if kind != "dm" && role != "owner" && role != "admin" {
-        return Err(ApiError::forbidden("only owner/admin can pin messages"));
+    if kind != "dm" && !has_admin_right(&conn, chat_id, auth.id, "pinMessages")? {
+        return Err(ApiError::forbidden("you do not have permission to pin messages"));
     }
     let now = now_ms();
     if req.pinned {

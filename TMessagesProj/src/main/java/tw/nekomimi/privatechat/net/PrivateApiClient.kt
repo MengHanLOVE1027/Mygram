@@ -2,6 +2,7 @@ package tw.nekomimi.privatechat.net
 
 import com.google.gson.Gson
 import org.telegram.messenger.FileLog
+import com.google.gson.JsonElement
 import com.google.gson.JsonObject
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -62,6 +63,12 @@ data class PrivateReaction(
     val userIds: List<Long>? = emptyList()
 )
 
+data class PrivateMessageReactionUser(
+    val user: PrivateUser,
+    val reaction: String,
+    val date: Long = 0
+)
+
 data class PrivateMessage(
     val id: Long = 0,
     val chatId: Long = 0,
@@ -88,6 +95,8 @@ data class PrivateMessage(
     val originalText: String? = null,
     val pinned: Boolean = false,
     val pinnedAt: Long? = null,
+    val noForwards: Boolean = false,
+    val postAuthor: String? = null,
     val reactions: List<PrivateReaction>? = emptyList()
 )
 
@@ -108,19 +117,86 @@ data class PrivateChat(
     val peerLastReadAt: Long = 0,
     val unreadCount: Int = 0,
     val lastMessage: PrivateMessage? = null,
-    val peer: PrivateUser? = null
+    val peer: PrivateUser? = null,
+    val slowMode: Long = 0,
+    val participantsHidden: Boolean = false,
+    val joinToSend: Boolean = false,
+    val joinByRequest: Boolean = false,
+    val signatures: Boolean = false,
+    val noForwards: Boolean = false,
+    val reactionsMode: String = "all",
+    val availableReactions: List<String>? = null,
+    val defaultBannedRights: Map<String, Boolean>? = null,
+    val wallpaper: JsonElement? = null,
+    val forum: Boolean = false,
+    val color: Long = 0,
+    val emojiStatusDocumentId: Long = 0,
+    val emojiStatusUntil: Long = 0,
+    val usernameActive: Boolean = true,
+    val discussionChatId: Long = 0,
+    val location: String = "",
+    val myRights: Map<String, Boolean>? = null,
+    val myBannedRights: Map<String, Boolean>? = null
 )
 
 data class PrivateChatMember(
     val user: PrivateUser = PrivateUser(),
     val role: String = "member",
     val joinedAt: Long = 0,
-    val lastReadId: Long = 0
+    val lastReadId: Long = 0,
+    val rights: Map<String, Boolean>? = null,
+    val bannedRights: Map<String, Boolean>? = null,
+    val banUntil: Long = 0,
+    val rank: String = ""
+)
+
+data class PrivateChatBan(
+    val user: PrivateUser = PrivateUser(),
+    val rights: Map<String, Boolean>? = null,
+    val until: Long = 0,
+    val bannedBy: Long = 0,
+    val bannedAt: Long = 0
 )
 
 data class PrivateChatDetail(
     val chat: PrivateChat = PrivateChat(),
-    val members: List<PrivateChatMember> = emptyList()
+    val members: List<PrivateChatMember> = emptyList(),
+    val bans: List<PrivateChatBan> = emptyList(),
+    val joinRequests: List<PrivateJoinRequest> = emptyList()
+)
+
+data class PrivateJoinRequest(
+    val user: PrivateUser = PrivateUser(),
+    val createdAt: Long = 0
+)
+
+data class PrivateJoinResult(
+    val chat: PrivateChat? = null,
+    val pending: Boolean = false
+)
+
+data class PrivateJoinDecision(
+    val approved: Boolean = false,
+    val chat: PrivateChat? = null
+)
+
+data class PrivateSyncState(
+    val pts: Int = 0,
+    val date: Long = 0
+)
+
+data class PrivateSyncEvent(
+    val pts: Int = 0,
+    val type: String = "",
+    val data: JsonObject? = null
+)
+
+data class PrivateSyncDifference(
+    val pts: Int = 0,
+    val nextPts: Int = 0,
+    val date: Long = 0,
+    val hasMore: Boolean = false,
+    val events: List<PrivateSyncEvent>? = emptyList()
 )
 
 data class PrivateHistory(
@@ -317,6 +393,12 @@ class PrivateApiClient @JvmOverloads constructor(
     }
 
     // ---------- chats ----------
+    fun getSyncState(): PrivateSyncState =
+        call("GET", "/sync/state", null, PrivateSyncState::class.java)
+
+    fun getSyncDifference(pts: Int, limit: Int = 200): PrivateSyncDifference =
+        call("GET", "/sync/difference?pts=$pts&limit=$limit", null, PrivateSyncDifference::class.java)
+
     fun listChats(): List<PrivateChat> {
         val node = call("GET", "/chats", null, JsonObject::class.java)
         return node.getAsJsonArray("chats").map { gson.fromJson(it, PrivateChat::class.java) }
@@ -327,8 +409,11 @@ class PrivateApiClient @JvmOverloads constructor(
         return gson.fromJson(node.get("chat"), PrivateChat::class.java)
     }
 
-    fun createGroup(title: String, memberIds: List<Long>): PrivateChat {
-        val node = call("POST", "/chats", mapOf("kind" to "group", "title" to title, "memberIds" to memberIds), JsonObject::class.java)
+    @JvmOverloads
+    fun createGroup(title: String, memberIds: List<Long>, forum: Boolean = false): PrivateChat {
+        val body = mutableMapOf<String, Any>("kind" to "group", "title" to title, "memberIds" to memberIds)
+        if (forum) body["forum"] = true
+        val node = call("POST", "/chats", body, JsonObject::class.java)
         return gson.fromJson(node.get("chat"), PrivateChat::class.java)
     }
 
@@ -348,9 +433,24 @@ class PrivateApiClient @JvmOverloads constructor(
         call("DELETE", "/chats/$chatId", null, JsonObject::class.java)
     }
 
-    fun setAdmin(chatId: Long, userId: Long, admin: Boolean) {
-        call("POST", "/chats/$chatId/admins/$userId", mapOf("admin" to admin), JsonObject::class.java)
+    fun setAdmin(chatId: Long, userId: Long, admin: Boolean, rights: JsonObject? = null, rank: String? = null) {
+        val body = mutableMapOf<String, Any>("admin" to admin)
+        if (rights != null) body["rights"] = rights
+        if (rank != null) body["rank"] = rank
+        call("POST", "/chats/$chatId/admins/$userId", body, JsonObject::class.java)
     }
+
+    fun setBanned(chatId: Long, userId: Long, rights: JsonObject, untilDate: Long = 0): JsonObject {
+        return call("PUT", "/chats/$chatId/banned/$userId", mapOf("rights" to rights, "untilDate" to untilDate), JsonObject::class.java)
+    }
+
+    fun updateChatSettings(chatId: Long, body: Map<String, Any>): PrivateChat {
+        val node = call("PATCH", "/chats/$chatId/settings", body, JsonObject::class.java)
+        return gson.fromJson(node.get("chat"), PrivateChat::class.java)
+    }
+
+    fun transferOwner(chatId: Long, userId: Long): JsonObject =
+        call("POST", "/chats/$chatId/transfer-owner", mapOf("userId" to userId), JsonObject::class.java)
 
     fun searchChannels(q: String): List<PrivateChat> {
         val encoded = URLEncoder.encode(q, "UTF-8")
@@ -373,14 +473,23 @@ class PrivateApiClient @JvmOverloads constructor(
         return gson.fromJson(node.get("chat"), PrivateChat::class.java)
     }
 
-    fun joinChannel(username: String): PrivateChat {
+    fun joinChannel(username: String): PrivateJoinResult {
         val node = call("POST", "/channels/join", mapOf("username" to username), JsonObject::class.java)
+        if (node.get("pending")?.asBoolean == true) return PrivateJoinResult(null, true)
         val chat = node.get("chat")
         if (chat != null && !chat.isJsonNull) {
-            return gson.fromJson(chat, PrivateChat::class.java)
+            return PrivateJoinResult(gson.fromJson(chat, PrivateChat::class.java), false)
         }
-        return listChats().firstOrNull { it.username != null && it.username.equals(username, true) }
+        val joined = listChats().firstOrNull { it.username != null && it.username.equals(username, true) }
             ?: throw PrivateApiException(404, "channel not found after join")
+        return PrivateJoinResult(joined, false)
+    }
+
+    fun decideJoinRequest(chatId: Long, userId: Long, approve: Boolean): PrivateJoinDecision {
+        val node = call("POST", "/chats/$chatId/join-requests/$userId", mapOf("approve" to approve), JsonObject::class.java)
+        val chatNode = node.get("chat")
+        val chat = if (chatNode != null && !chatNode.isJsonNull) gson.fromJson(chatNode, PrivateChat::class.java) else null
+        return PrivateJoinDecision(node.get("approved")?.asBoolean ?: approve, chat)
     }
 
     // ---------- messages ----------
@@ -418,6 +527,24 @@ class PrivateApiClient @JvmOverloads constructor(
 
     fun getMessage(messageId: Long): PrivateMessage =
         call("GET", "/messages/$messageId", null, PrivateMessage::class.java)
+
+    /** Build Telegram-style per-user reaction entries from the aggregated message payload. */
+    fun getMessageReactionUsers(messageId: Long): List<PrivateMessageReactionUser> {
+        val msg = getMessage(messageId)
+        val result = ArrayList<PrivateMessageReactionUser>()
+        val cache = HashMap<Long, PrivateUser?>()
+        for (r in msg.reactions.orEmpty()) {
+            for (uid in r.userIds.orEmpty()) {
+                val user = if (cache.containsKey(uid)) cache[uid] else {
+                    val u = try { getUser(uid) } catch (e: Exception) { null }
+                    cache[uid] = u
+                    u
+                }
+                if (user != null) result.add(PrivateMessageReactionUser(user, r.reaction, msg.createdAt))
+            }
+        }
+        return result
+    }
 
     fun editMessage(messageId: Long, text: String): PrivateMessage {
         val current = getMessage(messageId)
@@ -481,7 +608,7 @@ class PrivateApiClient @JvmOverloads constructor(
     }
 
     fun downloadMedia(media: PrivateMedia): ByteArray {
-        val req = Request.Builder().url(mediaUrl(media)).build()
+        val req = Request.Builder().url(mediaUrl(media)).header("Authorization", authHeader()).build()
         http.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) throw errorFrom(resp)
             return MygramE2ee.decryptMedia(media.id, resp.body?.bytes() ?: ByteArray(0))
@@ -489,7 +616,7 @@ class PrivateApiClient @JvmOverloads constructor(
     }
 
     fun downloadMediaById(mediaId: Long): ByteArray {
-        val req = Request.Builder().url("$api/media/$mediaId").build()
+        val req = Request.Builder().url("$api/media/$mediaId").header("Authorization", authHeader()).build()
         http.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) throw errorFrom(resp)
             return MygramE2ee.decryptMedia(mediaId, resp.body?.bytes() ?: ByteArray(0))

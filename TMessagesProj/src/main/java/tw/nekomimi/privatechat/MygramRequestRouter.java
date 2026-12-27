@@ -5,6 +5,10 @@ import android.content.SharedPreferences;
 import android.graphics.BitmapFactory;
 import android.os.Build;
 
+import com.google.gson.Gson;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+
 import org.telegram.messenger.AccountInstance;
 import org.telegram.messenger.AndroidUtilities;
 import org.telegram.messenger.ApplicationLoader;
@@ -43,13 +47,21 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import tw.nekomimi.privatechat.net.PrivateApiClient;
 import tw.nekomimi.privatechat.net.PrivateApiException;
 import tw.nekomimi.privatechat.net.PrivateChat;
+import tw.nekomimi.privatechat.net.PrivateChatBan;
 import tw.nekomimi.privatechat.net.PrivateChatDetail;
 import tw.nekomimi.privatechat.net.PrivateChatMember;
 import tw.nekomimi.privatechat.net.PrivateHistory;
+import tw.nekomimi.privatechat.net.PrivateJoinDecision;
+import tw.nekomimi.privatechat.net.PrivateJoinRequest;
+import tw.nekomimi.privatechat.net.PrivateJoinResult;
+import tw.nekomimi.privatechat.net.PrivateMessageReactionUser;
 import tw.nekomimi.privatechat.net.PrivateMedia;
 import tw.nekomimi.privatechat.net.PrivateMessage;
 import tw.nekomimi.privatechat.net.PrivateReaction;
 import tw.nekomimi.privatechat.net.PrivateUser;
+import tw.nekomimi.privatechat.net.PrivateSyncDifference;
+import tw.nekomimi.privatechat.net.PrivateSyncEvent;
+import tw.nekomimi.privatechat.net.PrivateSyncState;
 
 /** Routes the original Nekogram TL request surface to the self-hosted Mygram NP/1 API. */
 public final class MygramRequestRouter {
@@ -239,19 +251,17 @@ public final class MygramRequestRouter {
         TLObject extended = extendedRequest(account, client, request, selfId);
         if (extended != null) return extended;
         if (request instanceof TLRPC.TL_updates_getState) {
+            PrivateSyncState state = client.getSyncState();
             TLRPC.TL_updates_state res = new TLRPC.TL_updates_state();
-            res.date = (int) (System.currentTimeMillis() / 1000);
-            res.pts = 1;
+            res.date = (int) state.getDate();
+            res.pts = state.getPts();
             res.qts = 0;
             res.seq = 1;
             res.unread_count = 0;
             return res;
         }
         if (request instanceof TLRPC.TL_updates_getDifference) {
-            TLRPC.TL_updates_differenceEmpty res = new TLRPC.TL_updates_differenceEmpty();
-            res.date = (int) (System.currentTimeMillis() / 1000);
-            res.seq = 1;
-            return res;
+            return syncDifference(account, client, (TLRPC.TL_updates_getDifference) request, selfId);
         }
         if (request instanceof TLRPC.TL_help_getPromoData) {
             TLRPC.TL_help_promoDataEmpty res = new TLRPC.TL_help_promoDataEmpty();
@@ -467,12 +477,15 @@ public final class MygramRequestRouter {
             String clientMsgId = Long.toUnsignedString(req.random_id);
             rememberSend(clientMsgId);
             PrivateMessage sent = client.sendMessage(chatId, req.message, clientMsgId, replyTo, null);
-            TLRPC.TL_updateShortSentMessage res = new TLRPC.TL_updateShortSentMessage();
-            res.out = true;
-            res.flags |= 2;
-            res.id = (int) sent.getId();
-            res.pts = (int) sent.getId();
-            res.pts_count = 1;
+            PrivateChat chat = chat(client, chatId);
+            TLRPC.TL_updates res = new TLRPC.TL_updates();
+            TLRPC.TL_message tl = message(sent, chat, selfId);
+            tl.random_id = req.random_id;
+            res.updates.add(messageIdUpdate(req.random_id, sent.getId()));
+            res.updates.add(newMessageUpdate(chat, tl));
+            addChat(res.chats, chat, selfId);
+            addUser(res.users, sent.getSender(), selfId);
+            addUser(res.users, PrivateSession.INSTANCE.user(ApplicationLoader.applicationContext), selfId);
             res.date = (int) (sent.getCreatedAt() / 1000);
             return res;
         }
@@ -853,6 +866,56 @@ public final class MygramRequestRouter {
             rememberChat(detail.getChat());
             return channelParticipants(detail, req, selfId);
         }
+        if (request instanceof TLRPC.TL_messages_getChatInviteImporters) {
+            TLRPC.TL_messages_getChatInviteImporters req = (TLRPC.TL_messages_getChatInviteImporters) request;
+            long chatId = resolveChatId(client, req.peer);
+            PrivateChatDetail detail = client.getChatDetail(chatId);
+            rememberChat(detail.getChat());
+            String queryText = req.q == null ? "" : req.q.trim().toLowerCase(java.util.Locale.ROOT);
+            long offsetUserId = 0;
+            if (req.offset_user instanceof TLRPC.TL_inputUser) offsetUserId = ((TLRPC.TL_inputUser) req.offset_user).user_id;
+            TLRPC.TL_messages_chatInviteImporters result = new TLRPC.TL_messages_chatInviteImporters();
+            int offset = -1;
+            java.util.List<PrivateJoinRequest> requests = detail.getJoinRequests();
+            if (requests != null && offsetUserId != 0) {
+                for (int i = 0; i < requests.size(); i++) {
+                    if (requests.get(i).getUser().getId() == offsetUserId) { offset = i; break; }
+                }
+            }
+            int limit = req.limit <= 0 ? 30 : req.limit;
+            int total = 0;
+            for (int i = 0; i < (requests == null ? 0 : requests.size()); i++) {
+                PrivateJoinRequest pending = requests.get(i);
+                PrivateUser user = pending.getUser();
+                if (user == null) continue;
+                String haystack = ((user.getDisplayName() == null ? "" : user.getDisplayName()) + " " + (user.getUsername() == null ? "" : user.getUsername())).toLowerCase(java.util.Locale.ROOT);
+                if (!queryText.isEmpty() && !haystack.contains(queryText)) continue;
+                total++;
+                if (offset >= 0 && i <= offset) continue;
+                if (result.importers.size() >= limit) continue;
+                TLRPC.TL_chatInviteImporter importer = new TLRPC.TL_chatInviteImporter();
+                importer.user_id = user.getId();
+                importer.date = (int) (pending.getCreatedAt() / 1000);
+                importer.requested = true;
+                importer.flags = 1;
+                result.importers.add(importer);
+                addUser(result.users, user, selfId);
+            }
+            result.count = total;
+            return result;
+        }
+        if (request instanceof TLRPC.TL_messages_hideChatJoinRequest) {
+            TLRPC.TL_messages_hideChatJoinRequest req = (TLRPC.TL_messages_hideChatJoinRequest) request;
+            long chatId = resolveChatId(client, req.peer);
+            long uid = req.user_id == null ? 0 : req.user_id.user_id;
+            if (uid == 0) throw new PrivateApiException(400, MygramStrings.pick("成员参数无效", "Invalid member"));
+            PrivateJoinDecision decision = client.decideJoinRequest(chatId, uid, req.approved);
+            if (decision.getChat() != null) {
+                rememberChat(decision.getChat());
+                return chatUpdates(decision.getChat(), selfId);
+            }
+            return emptyUpdates();
+        }
         if (request instanceof TLRPC.TL_channels_getChannels) {
             TLRPC.TL_channels_getChannels req = (TLRPC.TL_channels_getChannels) request;
             TLRPC.TL_messages_chats res = new TLRPC.TL_messages_chats();
@@ -944,7 +1007,8 @@ public final class MygramRequestRouter {
             TLRPC.TL_channels_editAdmin req = (TLRPC.TL_channels_editAdmin) request;
             long chatId = req.channel == null ? 0 : req.channel.channel_id;
             long uid = inputUserId(req.user_id, selfId);
-            client.setAdmin(chatId, uid, hasAnyAdminRight(req.admin_rights));
+            boolean admin = hasAnyAdminRight(req.admin_rights);
+            client.setAdmin(chatId, uid, admin, adminRightsJson(req.admin_rights), req.rank);
             try {
                 PrivateChatDetail detail = client.getChatDetail(chatId);
                 rememberChat(detail.getChat());
@@ -953,15 +1017,25 @@ public final class MygramRequestRouter {
                 return emptyUpdates();
             }
         }
+        if (request instanceof TLRPC.TL_channels_editCreator) {
+            TLRPC.TL_channels_editCreator req = (TLRPC.TL_channels_editCreator) request;
+            long chatId = req.channel == null ? 0 : req.channel.channel_id;
+            long uid = inputUserId(req.user_id, selfId);
+            client.transferOwner(chatId, uid);
+            PrivateChatDetail detail = client.getChatDetail(chatId);
+            rememberChat(detail.getChat());
+            return chatUpdates(detail.getChat(), selfId);
+        }
         if (request instanceof TLRPC.TL_channels_editBanned) {
             TLRPC.TL_channels_editBanned req = (TLRPC.TL_channels_editBanned) request;
             long chatId = req.channel == null ? 0 : req.channel.channel_id;
             long uid = inputPeerUserId(req.participant, selfId);
             if (uid == 0) throw new PrivateApiException(400, MygramStrings.pick("成员参数无效", "Invalid member"));
-            client.removeMember(chatId, uid);
+            JsonObject rights = bannedRightsJson(req.banned_rights);
+            long until = req.banned_rights == null ? 0 : req.banned_rights.until_date;
+            client.setBanned(chatId, uid, rights, until);
             if (uid == selfId) {
                 CHAT_CACHE.remove(chatId);
-                return emptyUpdates();
             }
             try {
                 PrivateChatDetail detail = client.getChatDetail(chatId);
@@ -979,7 +1053,9 @@ public final class MygramRequestRouter {
             return emptyUpdates();
         }
         if (request instanceof TLRPC.TL_channels_toggleSignatures) {
-            return emptyUpdates();
+            TLRPC.TL_channels_toggleSignatures req = (TLRPC.TL_channels_toggleSignatures) request;
+            return updateChatSetting(client, req.channel == null ? 0 : req.channel.channel_id,
+                    "signatures", req.signatures_enabled, selfId);
         }
         if (request instanceof TLRPC.TL_channels_readHistory) {
             TLRPC.TL_channels_readHistory req = (TLRPC.TL_channels_readHistory) request;
@@ -1002,7 +1078,7 @@ public final class MygramRequestRouter {
             TLRPC.TL_channels_createChannel req = (TLRPC.TL_channels_createChannel) request;
             PrivateChat chat;
             if (req.megagroup || req.forum) {
-                chat = client.createGroup(req.title, new ArrayList<>());
+                chat = client.createGroup(req.title, new ArrayList<>(), req.forum);
             } else {
                 chat = client.createChannel(req.title, "", req.about == null ? "" : req.about);
             }
@@ -1044,7 +1120,11 @@ public final class MygramRequestRouter {
             if (username == null || username.isEmpty()) {
                 throw new PrivateApiException(400, MygramStrings.pick("频道缺少用户名", "Channel has no username"));
             }
-            PrivateChat joined = client.joinChannel(username);
+            PrivateJoinResult joinResult = client.joinChannel(username);
+            if (joinResult.getPending()) {
+                throw new PrivateApiException(400, "INVITE_REQUEST_SENT");
+            }
+            PrivateChat joined = joinResult.getChat();
             rememberChat(joined);
             TLRPC.TL_updates updates = new TLRPC.TL_updates();
             addChat(updates.chats, joined, selfId);
@@ -1146,29 +1226,21 @@ public final class MygramRequestRouter {
             if (pm.getChatId() != chatId) throw new PrivateApiException(400, "MESSAGE_NOT_IN_CHAT");
             boolean pinned = !req.unpin;
             PrivateMessage updated = client.setMessagePinned(pm.getId(), pinned);
-            TLRPC.TL_updates res = new TLRPC.TL_updates();
-            if ("channel".equals(chat.getKind())) {
+            TLRPC.TL_updateShort res = new TLRPC.TL_updateShort();
+            if (!"dm".equals(chat.getKind())) {
                 org.telegram.tgnet.tl.TL_update.TL_updatePinnedChannelMessages update = new org.telegram.tgnet.tl.TL_update.TL_updatePinnedChannelMessages();
                 update.pinned = pinned;
                 update.channel_id = chatId;
                 update.messages.add((int) updated.getId());
-                update.pts = 0;
-                update.pts_count = 0;
-                res.updates.add(update);
+                res.update = update;
             } else {
                 org.telegram.tgnet.tl.TL_update.TL_updatePinnedMessages update = new org.telegram.tgnet.tl.TL_update.TL_updatePinnedMessages();
                 update.pinned = pinned;
                 update.peer = peer(chat);
                 update.messages.add((int) updated.getId());
-                update.pts = 0;
-                update.pts_count = 0;
-                res.updates.add(update);
+                res.update = update;
             }
-            addChat(res.chats, chat, selfId);
-            addUser(res.users, updated.getSender(), selfId);
-            addUser(res.users, PrivateSession.INSTANCE.user(ApplicationLoader.applicationContext), selfId);
             res.date = (int) (System.currentTimeMillis() / 1000);
-            res.seq = 0;
             return res;
         }
 
@@ -1350,12 +1422,38 @@ public final class MygramRequestRouter {
             return res;
         }
         if (request instanceof TLRPC.TL_messages_readMessageContents) {
+            TLRPC.TL_messages_readMessageContents req = (TLRPC.TL_messages_readMessageContents) request;
+            int max = 0;
+            if (req.id != null) {
+                for (Integer id : req.id) {
+                    if (id == null) continue;
+                    try {
+                        PrivateMessage pm = client.getMessage(id.longValue());
+                        client.markRead(pm.getChatId(), id.longValue());
+                    } catch (Throwable ignored) {}
+                    max = Math.max(max, id);
+                }
+            }
             TLRPC.TL_messages_affectedMessages res = new TLRPC.TL_messages_affectedMessages();
-            res.pts = 0;
+            res.pts = max;
             res.pts_count = 0;
             return res;
         }
         if (request instanceof TLRPC.TL_channels_readMessageContents) {
+            TLRPC.TL_channels_readMessageContents req = (TLRPC.TL_channels_readMessageContents) request;
+            int max = 0;
+            if (req.id != null) {
+                for (Integer id : req.id) {
+                    if (id == null) continue;
+                    max = Math.max(max, id);
+                }
+            }
+            if (req.channel != null && max > 0) {
+                try {
+                    long cid = req.channel.channel_id;
+                    if (cid > 0) client.markRead(cid, (long) max);
+                } catch (Throwable ignored) {}
+            }
             return new TLRPC.TL_boolTrue();
         }
         if (request instanceof TLRPC.TL_channels_getAdminLog) {
@@ -1531,8 +1629,31 @@ public final class MygramRequestRouter {
             return new TLRPC.TL_updates();
         }
         if (request instanceof TLRPC.TL_messages_getMessageReactionsList) {
+            TLRPC.TL_messages_getMessageReactionsList req = (TLRPC.TL_messages_getMessageReactionsList) request;
             TLRPC.TL_messages_messageReactionsList res = new TLRPC.TL_messages_messageReactionsList();
-            res.count = 0;
+            try {
+                long chatId = resolveChatId(client, req.peer);
+                PrivateChat chat = chat(client, chatId);
+                PrivateMessage pm = client.getMessage(req.id);
+                if (pm.getChatId() != chatId) throw new PrivateApiException(400, "MESSAGE_NOT_IN_CHAT");
+                int total = 0;
+                for (PrivateMessageReactionUser item : client.getMessageReactionUsers(pm.getId())) {
+                    if (item == null || item.getUser() == null) continue;
+                    PrivateUser user = item.getUser();
+                    TLRPC.TL_messagePeerReaction peerReaction = new TLRPC.TL_messagePeerReaction();
+                    peerReaction.peer_id = new TLRPC.TL_peerUser();
+                    peerReaction.peer_id.user_id = user.getId();
+                    peerReaction.date = (int) (item.getDate() / 1000);
+                    TLRPC.TL_reactionEmoji emoji = new TLRPC.TL_reactionEmoji();
+                    emoji.emoticon = item.getReaction() == null ? "" : item.getReaction();
+                    peerReaction.reaction = emoji;
+                    res.reactions.add(peerReaction);
+                    addUser(res.users, user, selfId);
+                    total++;
+                }
+                res.count = total;
+                addChat(res.chats, chat, selfId);
+            } catch (Throwable ignored) {}
             return res;
         }
         if (request instanceof TLRPC.TL_messages_hidePeerSettingsBar
@@ -1557,21 +1678,109 @@ public final class MygramRequestRouter {
             return res;
         }
         if (request instanceof TLRPC.TL_channels_toggleParticipantsHidden
-                || request instanceof TLRPC.TL_channels_toggleSlowMode
-                || request instanceof TLRPC.TL_channels_toggleJoinToSend
-                || request instanceof TLRPC.TL_channels_toggleJoinRequest
-                || request instanceof TLRPC.TL_channels_updateEmojiStatus
-                || request instanceof TLRPC.TL_channels_updateColor
-                || request instanceof TLRPC.TL_channels_toggleUsername
-                || request instanceof TLRPC.TL_messages_setChatAvailableReactions
-                || request instanceof TLRPC.TL_messages_toggleNoForwards
-                || request instanceof TLRPC.TL_messages_editChatDefaultBannedRights
-                || request instanceof TLRPC.TL_messages_setChatWallPaper) {
-            return emptyUpdates();
+                ) {
+            TLRPC.TL_channels_toggleParticipantsHidden req = (TLRPC.TL_channels_toggleParticipantsHidden) request;
+            return updateChatSetting(client, req.channel == null ? 0 : req.channel.channel_id,
+                    "participantsHidden", req.enabled, selfId);
+        }
+        if (request instanceof TLRPC.TL_channels_toggleSlowMode) {
+            TLRPC.TL_channels_toggleSlowMode req = (TLRPC.TL_channels_toggleSlowMode) request;
+            return updateChatSetting(client, req.channel == null ? 0 : req.channel.channel_id,
+                    "slowMode", Math.max(0, req.seconds), selfId);
+        }
+        if (request instanceof TLRPC.TL_channels_toggleJoinToSend) {
+            TLRPC.TL_channels_toggleJoinToSend req = (TLRPC.TL_channels_toggleJoinToSend) request;
+            return updateChatSetting(client, req.channel == null ? 0 : req.channel.channel_id,
+                    "joinToSend", req.enabled, selfId);
+        }
+        if (request instanceof TLRPC.TL_channels_toggleJoinRequest) {
+            TLRPC.TL_channels_toggleJoinRequest req = (TLRPC.TL_channels_toggleJoinRequest) request;
+            return updateChatSetting(client, req.channel == null ? 0 : req.channel.channel_id,
+                    "joinByRequest", req.enabled, selfId);
+        }
+        if (request instanceof TLRPC.TL_channels_updateEmojiStatus) {
+            TLRPC.TL_channels_updateEmojiStatus req = (TLRPC.TL_channels_updateEmojiStatus) request;
+            long chatId = req.channel == null ? 0 : req.channel.channel_id;
+            long documentId = 0;
+            long until = 0;
+            if (req.emoji_status instanceof TLRPC.TL_emojiStatus) {
+                TLRPC.TL_emojiStatus status = (TLRPC.TL_emojiStatus) req.emoji_status;
+                documentId = status.document_id;
+                if ((status.flags & 1) != 0 && status.until > 0) until = (long) status.until * 1000L;
+            }
+            Map<String, Object> body = new LinkedHashMap<>();
+            body.put("emojiStatusDocumentId", Math.max(0, documentId));
+            body.put("emojiStatusUntil", until);
+            return updateChatSettings(client, chatId, body, selfId);
+        }
+        if (request instanceof TLRPC.TL_channels_updateColor) {
+            TLRPC.TL_channels_updateColor req = (TLRPC.TL_channels_updateColor) request;
+            return updateChatSetting(client, req.channel == null ? 0 : req.channel.channel_id,
+                    "color", Math.max(0, req.color & 0xFFFFFF), selfId);
+        }
+        if (request instanceof TLRPC.TL_channels_toggleUsername) {
+            TLRPC.TL_channels_toggleUsername req = (TLRPC.TL_channels_toggleUsername) request;
+            long chatId = req.channel == null ? 0 : req.channel.channel_id;
+            updateChatSetting(client, chatId, "usernameActive", req.active, selfId);
+            return new TLRPC.TL_boolTrue();
+        }
+        if (request instanceof TLRPC.TL_messages_setChatAvailableReactions) {
+            TLRPC.TL_messages_setChatAvailableReactions req = (TLRPC.TL_messages_setChatAvailableReactions) request;
+            long chatId = resolveChatId(client, req.peer);
+            String mode = "all";
+            ArrayList<String> reactions = new ArrayList<>();
+            if (req.available_reactions instanceof TLRPC.TL_chatReactionsNone) {
+                mode = "none";
+            } else if (req.available_reactions instanceof TLRPC.TL_chatReactionsSome) {
+                mode = "some";
+                TLRPC.TL_chatReactionsSome some = (TLRPC.TL_chatReactionsSome) req.available_reactions;
+                if (some.reactions != null) {
+                    for (TLRPC.Reaction reaction : some.reactions) {
+                        if (reaction instanceof TLRPC.TL_reactionEmoji) {
+                            String emoticon = ((TLRPC.TL_reactionEmoji) reaction).emoticon;
+                            if (emoticon != null && !emoticon.isEmpty() && !reactions.contains(emoticon)) {
+                                reactions.add(emoticon);
+                            }
+                        }
+                    }
+                }
+            }
+            Map<String, Object> body = new LinkedHashMap<>();
+            body.put("reactionsMode", mode);
+            body.put("availableReactions", reactions);
+            return updateChatSettings(client, chatId, body, selfId);
+        }
+        if (request instanceof TLRPC.TL_messages_toggleNoForwards) {
+            TLRPC.TL_messages_toggleNoForwards req = (TLRPC.TL_messages_toggleNoForwards) request;
+            return updateChatSetting(client, resolveChatId(client, req.peer),
+                    "noForwards", req.enabled, selfId);
+        }
+        if (request instanceof TLRPC.TL_messages_editChatDefaultBannedRights) {
+            TLRPC.TL_messages_editChatDefaultBannedRights req = (TLRPC.TL_messages_editChatDefaultBannedRights) request;
+            return updateChatSetting(client, resolveChatId(client, req.peer),
+                    "defaultBannedRights", bannedRightsJson(req.banned_rights), selfId);
+        }
+        if (request instanceof TLRPC.TL_messages_setChatWallPaper) {
+            TLRPC.TL_messages_setChatWallPaper req = (TLRPC.TL_messages_setChatWallPaper) request;
+            long chatId = resolveChatId(client, req.peer);
+            return updateChatSetting(client, chatId, "wallpaper",
+                    req.revert ? com.google.gson.JsonNull.INSTANCE : wallpaperInput(req.wallpaper), selfId);
         }
         if (request instanceof TLRPC.TL_channels_setDiscussionGroup
-                || request instanceof TLRPC.TL_channels_editLocation
-                || request instanceof TLRPC.TL_channels_setEmojiStickers) {
+                ) {
+            TLRPC.TL_channels_setDiscussionGroup req = (TLRPC.TL_channels_setDiscussionGroup) request;
+            long chatId = req.broadcast == null ? 0 : req.broadcast.channel_id;
+            long linked = req.group == null ? 0 : req.group.channel_id;
+            updateChatSetting(client, chatId, "discussionChatId", Math.max(0, linked), selfId);
+            return new TLRPC.TL_boolTrue();
+        }
+        if (request instanceof TLRPC.TL_channels_editLocation) {
+            TLRPC.TL_channels_editLocation req = (TLRPC.TL_channels_editLocation) request;
+            long chatId = req.channel == null ? 0 : req.channel.channel_id;
+            updateChatSetting(client, chatId, "location", req.address == null ? "" : req.address, selfId);
+            return new TLRPC.TL_boolTrue();
+        }
+        if (request instanceof TLRPC.TL_channels_setEmojiStickers) {
             return new TLRPC.TL_boolTrue();
         }
         if (request instanceof TLRPC.TL_contacts_block
@@ -1599,16 +1808,20 @@ public final class MygramRequestRouter {
         dialog.unread_count = chat.getUnreadCount();
         dialog.notify_settings = buildPeerNotifySettings(account, dialog.id, 0);
         dialog.last_message_date = last == null ? (int) (chat.getUpdatedAt() / 1000) : (int) (last.getCreatedAt() / 1000);
-        dialog.pts = dialog.top_message;
+        // The Mygram sync stream is global for DMs, groups and channels. A
+        // channel PTS copied from the message id would make Telegram filter the
+        // channel updates we return from updates.getDifference.
+        dialog.pts = 0;
         dialog.ttl_period = (int) chat.getTtlPeriod();
         return dialog;
     }
 
     private static TLRPC.TL_messages_peerDialogs buildPeerDialogs(int account, PrivateApiClient client, List<Long> ids, long selfId) throws Exception {
         TLRPC.TL_messages_peerDialogs res = new TLRPC.TL_messages_peerDialogs();
+        PrivateSyncState sync = client.getSyncState();
         res.state = new TLRPC.TL_updates_state();
-        res.state.date = (int) (System.currentTimeMillis() / 1000);
-        res.state.pts = 1;
+        res.state.date = (int) sync.getDate();
+        res.state.pts = sync.getPts();
         res.state.qts = 0;
         res.state.seq = 1;
         res.state.unread_count = 0;
@@ -1751,7 +1964,7 @@ public final class MygramRequestRouter {
             dialog.unread_count = chat.getUnreadCount();
             dialog.notify_settings = buildPeerNotifySettings(account, dialog.id, 0);
             dialog.last_message_date = last == null ? (int) (chat.getUpdatedAt() / 1000) : (int) (last.getCreatedAt() / 1000);
-            dialog.pts = dialog.top_message;
+            dialog.pts = 0;
             dialog.ttl_period = (int) chat.getTtlPeriod();
             res.dialogs.add(dialog);
             if (last != null) {
@@ -2155,6 +2368,14 @@ public final class MygramRequestRouter {
         if (msg.out) msg.flags |= 2;
         msg.message = source.getText() == null ? "" : source.getText();
         msg.date = (int) (source.getCreatedAt() / 1000);
+        if (source.getPostAuthor() != null && !source.getPostAuthor().isEmpty()) {
+            msg.post_author = source.getPostAuthor();
+            msg.flags |= 1 << 16;
+        }
+        if (source.getNoForwards()) {
+            msg.noforwards = true;
+            msg.flags |= 1 << 26;
+        }
         if (source.getTtlSeconds() != null && source.getTtlSeconds() > 0) {
             msg.ttl_period = (int) (long) source.getTtlSeconds();
         }
@@ -2268,6 +2489,7 @@ public final class MygramRequestRouter {
             chat.photo = new TLRPC.TL_chatPhotoEmpty();
             chat.date = (int) (source.getCreatedAt() / 1000);
             int flags = 0;
+            int flags2 = 0;
             if (isOwner) flags |= 1;
             if (!member) flags |= 4;
             if (isChannel) flags |= 32;
@@ -2277,17 +2499,55 @@ public final class MygramRequestRouter {
                 TLRPC.TL_username un = new TLRPC.TL_username();
                 un.username = source.getUsername();
                 un.editable = isOwner || isAdmin;
-                un.active = true;
-                un.flags = (un.editable ? 1 : 0) | 2;
+                un.active = source.getUsernameActive();
+                un.flags = (un.editable ? 1 : 0) | (un.active ? 2 : 0);
                 chat.usernames.add(un);
+                flags2 |= (1 << 0);
             }
             if (!isChannel) flags |= 256;
             if (isOwner || isAdmin) {
-                chat.admin_rights = isOwner ? fullAdminRights() : adminRights();
-                flags |= 16384;
+                chat.admin_rights = isOwner ? fullAdminRights() : adminRights(source.getMyRights());
+                flags |= (1 << 14);
+            }
+            Map<String, Boolean> myBanned = source.getMyBannedRights();
+            if (myBanned != null && !myBanned.isEmpty()) {
+                chat.banned_rights = bannedRights(myBanned, 0);
+                flags |= (1 << 15);
+            }
+            chat.default_banned_rights = bannedRights(source.getDefaultBannedRights(), 0);
+            flags |= (1 << 18);
+            chat.signatures = source.getSignatures();
+            if (chat.signatures) flags |= (1 << 11);
+            chat.slowmode_enabled = source.getSlowMode() > 0;
+            if (chat.slowmode_enabled) flags |= (1 << 22);
+            chat.noforwards = source.getNoForwards();
+            if (chat.noforwards) flags |= (1 << 27);
+            chat.join_to_send = source.getJoinToSend();
+            if (chat.join_to_send) flags |= (1 << 28);
+            chat.join_request = source.getJoinByRequest();
+            if (chat.join_request) flags |= (1 << 29);
+            chat.forum = source.getForum();
+            if (chat.forum) flags |= (1 << 30);
+            if (source.getColor() > 0) {
+                TLRPC.TL_peerColor color = new TLRPC.TL_peerColor();
+                color.flags = 1;
+                color.color = (int) source.getColor();
+                chat.color = color;
+                flags2 |= (1 << 7);
+            }
+            if (source.getEmojiStatusDocumentId() > 0) {
+                TLRPC.TL_emojiStatus status = new TLRPC.TL_emojiStatus();
+                status.document_id = source.getEmojiStatusDocumentId();
+                if (source.getEmojiStatusUntil() > 0) {
+                    status.flags = 1;
+                    status.until = (int) (source.getEmojiStatusUntil() / 1000);
+                }
+                chat.emoji_status = status;
+                flags2 |= (1 << 9);
             }
             flags |= (1 << 17);
             chat.flags = flags;
+            chat.flags2 = flags2;
             return chat;
         }
         TLRPC.TL_chat chat = new TLRPC.TL_chat();
@@ -2333,10 +2593,173 @@ public final class MygramRequestRouter {
         return r;
     }
 
+    private static TLRPC.TL_chatAdminRights adminRights(Map<String, Boolean> rights) {
+        TLRPC.TL_chatAdminRights r = new TLRPC.TL_chatAdminRights();
+        if (rights == null) return r;
+        r.change_info = Boolean.TRUE.equals(rights.get("changeInfo"));
+        r.post_messages = Boolean.TRUE.equals(rights.get("postMessages"));
+        r.edit_messages = Boolean.TRUE.equals(rights.get("editMessages"));
+        r.delete_messages = Boolean.TRUE.equals(rights.get("deleteMessages"));
+        r.ban_users = Boolean.TRUE.equals(rights.get("banUsers"));
+        r.invite_users = Boolean.TRUE.equals(rights.get("inviteUsers"));
+        r.pin_messages = Boolean.TRUE.equals(rights.get("pinMessages"));
+        r.add_admins = Boolean.TRUE.equals(rights.get("addAdmins"));
+        r.anonymous = Boolean.TRUE.equals(rights.get("anonymous"));
+        r.manage_call = Boolean.TRUE.equals(rights.get("manageCall"));
+        r.other = Boolean.TRUE.equals(rights.get("other"));
+        r.manage_topics = Boolean.TRUE.equals(rights.get("manageTopics"));
+        r.post_stories = Boolean.TRUE.equals(rights.get("postStories"));
+        r.edit_stories = Boolean.TRUE.equals(rights.get("editStories"));
+        r.delete_stories = Boolean.TRUE.equals(rights.get("deleteStories"));
+        r.manage_direct_messages = Boolean.TRUE.equals(rights.get("manageDirectMessages"));
+        r.manage_ranks = Boolean.TRUE.equals(rights.get("manageRanks"));
+        r.manage_linked_peers = Boolean.TRUE.equals(rights.get("manageLinkedPeers"));
+        r.manage_welcome_messages = Boolean.TRUE.equals(rights.get("manageWelcomeMessages"));
+        r.flags = 0x7fffffff;
+        return r;
+    }
+
+    private static JsonObject adminRightsJson(TLRPC.TL_chatAdminRights r) {
+        JsonObject o = new JsonObject();
+        if (r == null) return o;
+        putRight(o, "changeInfo", r.change_info);
+        putRight(o, "postMessages", r.post_messages);
+        putRight(o, "editMessages", r.edit_messages);
+        putRight(o, "deleteMessages", r.delete_messages);
+        putRight(o, "banUsers", r.ban_users);
+        putRight(o, "inviteUsers", r.invite_users);
+        putRight(o, "pinMessages", r.pin_messages);
+        putRight(o, "addAdmins", r.add_admins);
+        putRight(o, "anonymous", r.anonymous);
+        putRight(o, "manageCall", r.manage_call);
+        putRight(o, "other", r.other);
+        putRight(o, "manageTopics", r.manage_topics);
+        putRight(o, "postStories", r.post_stories);
+        putRight(o, "editStories", r.edit_stories);
+        putRight(o, "deleteStories", r.delete_stories);
+        putRight(o, "manageDirectMessages", r.manage_direct_messages);
+        putRight(o, "manageRanks", r.manage_ranks);
+        putRight(o, "manageLinkedPeers", r.manage_linked_peers);
+        putRight(o, "manageWelcomeMessages", r.manage_welcome_messages);
+        return o;
+    }
+
+    private static void putRight(JsonObject o, String key, boolean value) {
+        if (value) o.addProperty(key, true);
+    }
+
+    private static TLRPC.TL_chatBannedRights bannedRights(Map<String, Boolean> rights, int untilDate) {
+        TLRPC.TL_chatBannedRights r = new TLRPC.TL_chatBannedRights();
+        if (rights != null) {
+            r.view_messages = Boolean.TRUE.equals(rights.get("viewMessages"));
+            r.send_messages = Boolean.TRUE.equals(rights.get("sendMessages"));
+            r.send_media = Boolean.TRUE.equals(rights.get("sendMedia"));
+            r.send_stickers = Boolean.TRUE.equals(rights.get("sendStickers"));
+            r.send_gifs = Boolean.TRUE.equals(rights.get("sendGifs"));
+            r.send_games = Boolean.TRUE.equals(rights.get("sendGames"));
+            r.send_inline = Boolean.TRUE.equals(rights.get("sendInline"));
+            r.embed_links = Boolean.TRUE.equals(rights.get("embedLinks"));
+            r.send_polls = Boolean.TRUE.equals(rights.get("sendPolls"));
+            r.change_info = Boolean.TRUE.equals(rights.get("changeInfo"));
+            r.invite_users = Boolean.TRUE.equals(rights.get("inviteUsers"));
+            r.pin_messages = Boolean.TRUE.equals(rights.get("pinMessages"));
+            r.manage_topics = Boolean.TRUE.equals(rights.get("manageTopics"));
+            r.send_photos = Boolean.TRUE.equals(rights.get("sendPhotos"));
+            r.send_videos = Boolean.TRUE.equals(rights.get("sendVideos"));
+            r.send_roundvideos = Boolean.TRUE.equals(rights.get("sendRoundvideos"));
+            r.send_audios = Boolean.TRUE.equals(rights.get("sendAudios"));
+            r.send_voices = Boolean.TRUE.equals(rights.get("sendVoices"));
+            r.send_docs = Boolean.TRUE.equals(rights.get("sendDocs"));
+            r.send_plain = Boolean.TRUE.equals(rights.get("sendPlain"));
+            r.edit_rank = Boolean.TRUE.equals(rights.get("editRank"));
+            r.send_reactions = Boolean.TRUE.equals(rights.get("sendReactions"));
+            r.manage_linked_peers = Boolean.TRUE.equals(rights.get("manageLinkedPeers"));
+        }
+        r.until_date = untilDate;
+        r.flags = 0x7fffffff;
+        return r;
+    }
+
+    private static JsonObject bannedRightsJson(TLRPC.TL_chatBannedRights r) {
+        JsonObject o = new JsonObject();
+        if (r == null) return o;
+        putRight(o, "viewMessages", r.view_messages);
+        putRight(o, "sendMessages", r.send_messages);
+        putRight(o, "sendMedia", r.send_media);
+        putRight(o, "sendStickers", r.send_stickers);
+        putRight(o, "sendGifs", r.send_gifs);
+        putRight(o, "sendGames", r.send_games);
+        putRight(o, "sendInline", r.send_inline);
+        putRight(o, "embedLinks", r.embed_links);
+        putRight(o, "sendPolls", r.send_polls);
+        putRight(o, "changeInfo", r.change_info);
+        putRight(o, "inviteUsers", r.invite_users);
+        putRight(o, "pinMessages", r.pin_messages);
+        putRight(o, "manageTopics", r.manage_topics);
+        putRight(o, "sendPhotos", r.send_photos);
+        putRight(o, "sendVideos", r.send_videos);
+        putRight(o, "sendRoundvideos", r.send_roundvideos);
+        putRight(o, "sendAudios", r.send_audios);
+        putRight(o, "sendVoices", r.send_voices);
+        putRight(o, "sendDocs", r.send_docs);
+        putRight(o, "sendPlain", r.send_plain);
+        putRight(o, "editRank", r.edit_rank);
+        putRight(o, "sendReactions", r.send_reactions);
+        putRight(o, "manageLinkedPeers", r.manage_linked_peers);
+        return o;
+    }
+
+    private static TLRPC.WallPaper wallpaperTl(JsonElement element) {
+        if (element == null || !element.isJsonObject()) return null;
+        JsonObject o = element.getAsJsonObject();
+        if (!o.has("id") || o.get("id").isJsonNull()) return null;
+        TLRPC.TL_wallPaper w = new TLRPC.TL_wallPaper();
+        w.id = o.get("id").getAsLong();
+        w.access_hash = o.has("accessHash") && !o.get("accessHash").isJsonNull() ? o.get("accessHash").getAsLong() : 0;
+        w.slug = o.has("slug") && !o.get("slug").isJsonNull() ? o.get("slug").getAsString() : "";
+        w.document = new TLRPC.TL_documentEmpty();
+        w.flags = 0;
+        return w;
+    }
+
+    private static Object wallpaperInput(TLRPC.InputWallPaper wallpaper) {
+        if (wallpaper instanceof TLRPC.TL_inputWallPaper) {
+            TLRPC.TL_inputWallPaper w = (TLRPC.TL_inputWallPaper) wallpaper;
+            Map<String, Object> out = new LinkedHashMap<>();
+            out.put("id", w.id);
+            out.put("accessHash", w.access_hash);
+            return out;
+        }
+        if (wallpaper instanceof TLRPC.TL_inputWallPaperSlug) {
+            return ((TLRPC.TL_inputWallPaperSlug) wallpaper).slug;
+        }
+        if (wallpaper instanceof TLRPC.TL_inputWallPaperNoFile) {
+            Map<String, Object> out = new LinkedHashMap<>();
+            out.put("id", ((TLRPC.TL_inputWallPaperNoFile) wallpaper).id);
+            return out;
+        }
+        return com.google.gson.JsonNull.INSTANCE;
+    }
+
+    private static TLRPC.TL_updates updateChatSetting(PrivateApiClient client, long chatId, String key, Object value, long selfId) throws Exception {
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put(key, value);
+        return updateChatSettings(client, chatId, body, selfId);
+    }
+
+    private static TLRPC.TL_updates updateChatSettings(PrivateApiClient client, long chatId, Map<String, Object> body, long selfId) throws Exception {
+        if (chatId == 0) throw new PrivateApiException(400, MygramStrings.pick("群组参数无效", "Invalid chat"));
+        PrivateChat updated = client.updateChatSettings(chatId, body);
+        rememberChat(updated);
+        return chatUpdates(updated, selfId);
+    }
+
     private static boolean hasAnyAdminRight(TLRPC.TL_chatAdminRights r) {
         return r != null && (r.change_info || r.post_messages || r.edit_messages || r.delete_messages
                 || r.ban_users || r.invite_users || r.pin_messages || r.add_admins || r.anonymous
-                || r.manage_call || r.other || r.manage_topics);
+                || r.manage_call || r.other || r.manage_topics || r.post_stories || r.edit_stories
+                || r.delete_stories || r.manage_direct_messages || r.manage_ranks
+                || r.manage_linked_peers || r.manage_welcome_messages);
     }
 
     private static long inputPeerUserId(TLRPC.InputPeer peer, long selfId) {
@@ -2400,6 +2823,58 @@ public final class MygramRequestRouter {
             full.can_delete_channel = owner;
             full.flags = (1 << 0) | (1 << 1) | (1 << 2) | (1 << 3) | (1 << 6);
             full.flags2 = owner ? (1 << 0) : 0;
+            if (detail.getJoinRequests() != null && !detail.getJoinRequests().isEmpty()) {
+                full.requests_pending = detail.getJoinRequests().size();
+                full.recent_requesters = new ArrayList<>();
+                for (PrivateJoinRequest joinRequest : detail.getJoinRequests()) {
+                    if (joinRequest.getUser() != null) {
+                        full.recent_requesters.add(joinRequest.getUser().getId());
+                        addUser(res.users, joinRequest.getUser(), selfId);
+                    }
+                }
+                full.flags |= (1 << 28);
+            }
+            if (chat.getParticipantsHidden()) {
+                full.participants_hidden = true;
+                full.flags2 |= (1 << 2);
+            }
+            if (chat.getSlowMode() > 0) {
+                full.slowmode_seconds = (int) Math.min(Integer.MAX_VALUE, chat.getSlowMode());
+                full.flags |= (1 << 17);
+            }
+            if (chat.getTtlPeriod() > 0) {
+                full.ttl_period = (int) Math.min(Integer.MAX_VALUE, chat.getTtlPeriod());
+                full.flags |= (1 << 24);
+            }
+            if (chat.getDiscussionChatId() > 0) {
+                full.linked_chat_id = chat.getDiscussionChatId();
+                full.flags |= (1 << 14);
+            }
+            String reactionsMode = chat.getReactionsMode() == null ? "all" : chat.getReactionsMode();
+            if ("none".equals(reactionsMode)) {
+                full.available_reactions = new TLRPC.TL_chatReactionsNone();
+            } else if ("some".equals(reactionsMode)) {
+                TLRPC.TL_chatReactionsSome some = new TLRPC.TL_chatReactionsSome();
+                if (chat.getAvailableReactions() != null) {
+                    for (String emoticon : chat.getAvailableReactions()) {
+                        if (emoticon == null || emoticon.isEmpty()) continue;
+                        TLRPC.TL_reactionEmoji reaction = new TLRPC.TL_reactionEmoji();
+                        reaction.emoticon = emoticon;
+                        some.reactions.add(reaction);
+                    }
+                }
+                full.available_reactions = some;
+            } else {
+                full.available_reactions = new TLRPC.TL_chatReactionsAll();
+            }
+            full.flags |= (1 << 30);
+            full.reactions_limit = 100;
+            full.flags2 |= (1 << 13);
+            TLRPC.WallPaper wallpaper = wallpaperTl(chat.getWallpaper());
+            if (wallpaper != null) {
+                full.wallpaper = wallpaper;
+                full.flags2 |= (1 << 7);
+            }
             res.full_chat = full;
         } else {
             TLRPC.TL_chatFull full = new TLRPC.TL_chatFull();
@@ -2430,60 +2905,119 @@ public final class MygramRequestRouter {
     private static TLRPC.TL_channels_channelParticipants channelParticipants(PrivateChatDetail detail, TLRPC.TL_channels_getParticipants req, long selfId) {
         PrivateChat chat = detail.getChat();
         TLRPC.TL_channels_channelParticipants res = new TLRPC.TL_channels_channelParticipants();
-        if (req.filter instanceof TLRPC.TL_channelParticipantsBots
-                || req.filter instanceof TLRPC.TL_channelParticipantsKicked
-                || req.filter instanceof TLRPC.TL_channelParticipantsBanned) {
+        if (req.filter instanceof TLRPC.TL_channelParticipantsBots) {
             res.count = 0;
             return res;
         }
+        boolean bannedFilter = req.filter instanceof TLRPC.TL_channelParticipantsBanned;
+        boolean kickedFilter = req.filter instanceof TLRPC.TL_channelParticipantsKicked;
         boolean adminsOnly = req.filter instanceof TLRPC.TL_channelParticipantsAdmins;
         String query = req.filter == null || req.filter.q == null ? "" : req.filter.q.trim().toLowerCase();
-        ArrayList<PrivateChatMember> filtered = new ArrayList<>();
-        if (detail.getMembers() != null) {
+        ArrayList<TLRPC.ChannelParticipant> allParts = new ArrayList<>();
+        ArrayList<PrivateUser> allUsers = new ArrayList<>();
+        if (bannedFilter || kickedFilter) {
+            HashSet<Long> seen = new HashSet<>();
+            if (detail.getMembers() != null) {
+                for (PrivateChatMember m : detail.getMembers()) {
+                    if (m.getBannedRights() == null || m.getBannedRights().isEmpty()) continue;
+                    boolean restrictedView = Boolean.TRUE.equals(m.getBannedRights().get("viewMessages"));
+                    if (kickedFilter && !restrictedView) continue;
+                    if (bannedFilter && restrictedView) continue;
+                    TLRPC.TL_channelParticipantBanned p = new TLRPC.TL_channelParticipantBanned();
+                    p.peer = peerUserTl(m.getUser().getId());
+                    p.kicked_by = chat.getOwnerId();
+                    p.date = (int) (m.getJoinedAt() / 1000);
+                    p.banned_rights = bannedRights(m.getBannedRights(), (int) (m.getBanUntil() / 1000));
+                    p.left = false;
+                    p.flags = 0;
+                    if (m.getRank() != null && !m.getRank().isEmpty()) {
+                        p.rank = m.getRank();
+                        p.flags |= (1 << 2);
+                    }
+                    allParts.add(p);
+                    allUsers.add(m.getUser());
+                    seen.add(m.getUser().getId());
+                }
+            }
+            if (detail.getBans() != null) {
+                for (PrivateChatBan ban : detail.getBans()) {
+                    if (ban.getUser() == null || seen.contains(ban.getUser().getId())) continue;
+                    TLRPC.TL_channelParticipantBanned p = new TLRPC.TL_channelParticipantBanned();
+                    p.peer = peerUserTl(ban.getUser().getId());
+                    p.kicked_by = ban.getBannedBy();
+                    p.date = (int) (ban.getBannedAt() / 1000);
+                    p.banned_rights = bannedRights(ban.getRights(), (int) (ban.getUntil() / 1000));
+                    p.left = true;
+                    p.flags = 0;
+                    allParts.add(p);
+                    allUsers.add(ban.getUser());
+                }
+            }
+        } else if (detail.getMembers() != null) {
             for (PrivateChatMember m : detail.getMembers()) {
                 if (adminsOnly && !"owner".equals(m.getRole()) && !"admin".equals(m.getRole())) continue;
-                if (!query.isEmpty()) {
-                    String name = m.getUser().getDisplayName() == null ? "" : m.getUser().getDisplayName().toLowerCase();
-                    String username = m.getUser().getUsername() == null ? "" : m.getUser().getUsername().toLowerCase();
-                    if (!name.contains(query) && !username.contains(query)) continue;
+                long uid = m.getUser().getId();
+                int date = (int) (m.getJoinedAt() / 1000);
+                TLRPC.ChannelParticipant p;
+                if ("owner".equals(m.getRole())) {
+                    TLRPC.TL_channelParticipantCreator creator = new TLRPC.TL_channelParticipantCreator();
+                    creator.peer = peerUserTl(uid);
+                    creator.admin_rights = fullAdminRights();
+                    p = creator;
+                } else if ("admin".equals(m.getRole())) {
+                    TLRPC.TL_channelParticipantAdmin admin = new TLRPC.TL_channelParticipantAdmin();
+                    admin.peer = peerUserTl(uid);
+                    admin.inviter_id = chat.getOwnerId();
+                    admin.promoted_by = chat.getOwnerId();
+                    admin.date = date;
+                    admin.admin_rights = adminRights(m.getRights());
+                    admin.can_edit = chat.getOwnerId() == selfId && uid != selfId;
+                    admin.self = uid == selfId;
+                    admin.flags = (admin.can_edit ? 1 : 0) | (admin.self ? 2 : 0);
+                    p = admin;
+                } else if (m.getBannedRights() != null && !m.getBannedRights().isEmpty()) {
+                    TLRPC.TL_channelParticipantBanned banned = new TLRPC.TL_channelParticipantBanned();
+                    banned.peer = peerUserTl(uid);
+                    banned.kicked_by = chat.getOwnerId();
+                    banned.date = date;
+                    banned.banned_rights = bannedRights(m.getBannedRights(), (int) (m.getBanUntil() / 1000));
+                    banned.left = false;
+                    banned.flags = 0;
+                    if (m.getRank() != null && !m.getRank().isEmpty()) {
+                        banned.rank = m.getRank();
+                        banned.flags |= (1 << 2);
+                    }
+                    p = banned;
+                } else {
+                    TLRPC.TL_channelParticipant member = new TLRPC.TL_channelParticipant();
+                    member.peer = peerUserTl(uid);
+                    member.date = date;
+                    member.flags = 0;
+                    p = member;
                 }
-                filtered.add(m);
+                allParts.add(p);
+                allUsers.add(m.getUser());
             }
         }
-        res.count = filtered.size();
+        ArrayList<TLRPC.ChannelParticipant> filteredParts = new ArrayList<>();
+        ArrayList<PrivateUser> filteredUsers = new ArrayList<>();
+        for (int i = 0; i < allParts.size(); i++) {
+            PrivateUser u = allUsers.get(i);
+            if (!query.isEmpty()) {
+                String name = u.getDisplayName() == null ? "" : u.getDisplayName().toLowerCase(Locale.ROOT);
+                String username = u.getUsername() == null ? "" : u.getUsername().toLowerCase(Locale.ROOT);
+                if (!name.contains(query) && !username.contains(query)) continue;
+            }
+            filteredParts.add(allParts.get(i));
+            filteredUsers.add(u);
+        }
+        res.count = filteredParts.size();
         int offset = Math.max(0, req.offset);
         int limit = req.limit <= 0 ? 200 : Math.min(req.limit, 200);
-        int end = Math.min(filtered.size(), offset + limit);
+        int end = Math.min(filteredParts.size(), offset + limit);
         for (int i = offset; i < end; i++) {
-            PrivateChatMember m = filtered.get(i);
-            long uid = m.getUser().getId();
-            int date = (int) (m.getJoinedAt() / 1000);
-            TLRPC.ChannelParticipant p;
-            if ("owner".equals(m.getRole())) {
-                TLRPC.TL_channelParticipantCreator creator = new TLRPC.TL_channelParticipantCreator();
-                creator.peer = peerUserTl(uid);
-                creator.admin_rights = fullAdminRights();
-                p = creator;
-            } else if ("admin".equals(m.getRole())) {
-                TLRPC.TL_channelParticipantAdmin admin = new TLRPC.TL_channelParticipantAdmin();
-                admin.peer = peerUserTl(uid);
-                admin.inviter_id = chat.getOwnerId();
-                admin.promoted_by = chat.getOwnerId();
-                admin.date = date;
-                admin.admin_rights = adminRights();
-                admin.can_edit = chat.getOwnerId() == selfId;
-                admin.self = uid == selfId;
-                admin.flags = (admin.can_edit ? 1 : 0) | (admin.self ? 2 : 0);
-                p = admin;
-            } else {
-                TLRPC.TL_channelParticipant member = new TLRPC.TL_channelParticipant();
-                member.peer = peerUserTl(uid);
-                member.date = date;
-                member.flags = 0;
-                p = member;
-            }
-            res.participants.add(p);
-            addUser(res.users, m.getUser(), selfId);
+            res.participants.add(filteredParts.get(i));
+            addUser(res.users, filteredUsers.get(i), selfId);
         }
         addChat(res.chats, chat, selfId);
         addUser(res.users, PrivateSession.INSTANCE.user(ApplicationLoader.applicationContext), selfId);
@@ -2612,6 +3146,13 @@ public final class MygramRequestRouter {
                 source = client.getMessage(id.longValue());
             } catch (Throwable t) {
                 continue;
+            }
+            if (source.getNoForwards()) {
+                throw new PrivateApiException(403, MygramStrings.pick("该会话已禁止转发消息", "Forwarding is not allowed in this chat"));
+            }
+            PrivateChat sourceChat = chat(client, source.getChatId());
+            if (sourceChat.getNoForwards()) {
+                throw new PrivateApiException(403, MygramStrings.pick("该会话已禁止转发消息", "Forwarding is not allowed in this chat"));
             }
             long randomId = index < req.random_id.size() && req.random_id.get(index) != 0
                     ? req.random_id.get(index)
@@ -2856,6 +3397,276 @@ public final class MygramRequestRouter {
         update.random_id = randomId;
         update.id = (int) messageId;
         return update;
+    }
+
+    /**
+     * Rebuilds the user's missed durable updates from the server PTS log and
+     * returns Telegram's native difference response to updates.getDifference().
+     */
+    private static TLRPC.updates_Difference syncDifference(int account, PrivateApiClient client,
+                                                           TLRPC.TL_updates_getDifference request, long selfId) throws Exception {
+        Gson gson = new Gson();
+        PrivateSyncDifference diff = client.getSyncDifference(request.pts, 200);
+        LinkedHashMap<Long, PrivateChat> chatsById = new LinkedHashMap<>();
+        for (PrivateChat item : client.listChats()) {
+            if (item != null) {
+                rememberChat(item);
+                chatsById.put(item.getId(), item);
+            }
+        }
+        ArrayList<TLRPC.Update> updates = new ArrayList<>();
+        ArrayList<TLRPC.User> users = new ArrayList<>();
+        ArrayList<TLRPC.Chat> chats = new ArrayList<>();
+        PrivateUser self = PrivateSession.INSTANCE.user(ApplicationLoader.applicationContext);
+        boolean needResync = false;
+        List<PrivateSyncEvent> events = diff.getEvents();
+        if (events != null) {
+            for (PrivateSyncEvent event : events) {
+                if (event == null || event.getData() == null) {
+                    continue;
+                }
+                String type = event.getType();
+                int pts = event.getPts();
+                JsonObject data = event.getData();
+                if ("message.new".equals(type) || "message.edit".equals(type)) {
+                    if (!data.has("chatId") || !data.has("message") || data.get("message").isJsonNull()) {
+                        continue;
+                    }
+                    PrivateChat chat = chatsById.get(data.get("chatId").getAsLong());
+                    if (chat == null) {
+                        needResync = true;
+                        continue;
+                    }
+                    PrivateMessage source = gson.fromJson(data.get("message"), PrivateMessage.class);
+                    if (source == null) {
+                        continue;
+                    }
+                    TLRPC.TL_message tl = message(source, chat, selfId);
+                    if ("message.new".equals(type)) {
+                        if ("dm".equals(chat.getKind())) {
+                            TL_update.TL_updateNewMessage update = new TL_update.TL_updateNewMessage();
+                            update.message = tl;
+                            update.pts = pts;
+                            update.pts_count = 1;
+                            updates.add(update);
+                        } else {
+                            TL_update.TL_updateNewChannelMessage update = new TL_update.TL_updateNewChannelMessage();
+                            update.message = tl;
+                            update.pts = pts;
+                            update.pts_count = 1;
+                            updates.add(update);
+                        }
+                    } else if ("dm".equals(chat.getKind())) {
+                        TL_update.TL_updateEditMessage update = new TL_update.TL_updateEditMessage();
+                        update.message = tl;
+                        update.pts = pts;
+                        update.pts_count = 1;
+                        updates.add(update);
+                    } else {
+                        TL_update.TL_updateEditChannelMessage update = new TL_update.TL_updateEditChannelMessage();
+                        update.message = tl;
+                        update.pts = pts;
+                        update.pts_count = 1;
+                        updates.add(update);
+                    }
+                    addUser(users, source.getSender(), selfId);
+                    addUser(users, self, selfId);
+                    addChat(chats, chat, selfId);
+                    addUser(users, chat.getPeer(), selfId);
+                } else if ("message.delete".equals(type)) {
+                    if (!data.has("chatId") || !data.has("messageId")) {
+                        continue;
+                    }
+                    long chatId = data.get("chatId").getAsLong();
+                    int messageId = data.get("messageId").getAsInt();
+                    PrivateChat chat = chatsById.get(chatId);
+                    if (chat != null && !"dm".equals(chat.getKind())) {
+                        TL_update.TL_updateDeleteChannelMessages update = new TL_update.TL_updateDeleteChannelMessages();
+                        update.channel_id = chatId;
+                        update.messages.add(messageId);
+                        update.pts = pts;
+                        update.pts_count = 1;
+                        updates.add(update);
+                        addChat(chats, chat, selfId);
+                        addUser(users, chat.getPeer(), selfId);
+                    } else {
+                        TL_update.TL_updateDeleteMessages update = new TL_update.TL_updateDeleteMessages();
+                        update.messages.add(messageId);
+                        update.pts = pts;
+                        update.pts_count = 1;
+                        updates.add(update);
+                        if (chat != null) {
+                            addChat(chats, chat, selfId);
+                        }
+                    }
+                } else if ("message.reactions".equals(type)) {
+                    if (!data.has("chatId") || !data.has("message") || data.get("message").isJsonNull()) {
+                        continue;
+                    }
+                    PrivateChat chat = chatsById.get(data.get("chatId").getAsLong());
+                    PrivateMessage source = gson.fromJson(data.get("message"), PrivateMessage.class);
+                    if (chat == null || source == null) {
+                        needResync = true;
+                        continue;
+                    }
+                    TLRPC.TL_message tl = message(source, chat, selfId);
+                    TL_update.TL_updateMessageReactions update = new TL_update.TL_updateMessageReactions();
+                    update.peer = peer(chat);
+                    update.msg_id = (int) source.getId();
+                    update.reactions = tl.reactions != null ? (TLRPC.TL_messageReactions) tl.reactions : emptyReactions();
+                    update.updateUnreadState = false;
+                    updates.add(update);
+                    addUser(users, source.getSender(), selfId);
+                    addUser(users, self, selfId);
+                    addChat(chats, chat, selfId);
+                } else if ("message.pin".equals(type)) {
+                    if (!data.has("chatId") || !data.has("messageId") || !data.has("pinned")) {
+                        continue;
+                    }
+                    PrivateChat chat = chatsById.get(data.get("chatId").getAsLong());
+                    if (chat == null) {
+                        needResync = true;
+                        continue;
+                    }
+                    int messageId = data.get("messageId").getAsInt();
+                    boolean pinned = data.get("pinned").getAsBoolean();
+                    if ("dm".equals(chat.getKind())) {
+                        TL_update.TL_updatePinnedMessages update = new TL_update.TL_updatePinnedMessages();
+                        update.pinned = pinned;
+                        update.peer = peer(chat);
+                        update.messages.add(messageId);
+                        update.pts = pts;
+                        update.pts_count = 1;
+                        updates.add(update);
+                    } else {
+                        TL_update.TL_updatePinnedChannelMessages update = new TL_update.TL_updatePinnedChannelMessages();
+                        update.pinned = pinned;
+                        update.channel_id = chat.getId();
+                        update.messages.add(messageId);
+                        update.pts = pts;
+                        update.pts_count = 1;
+                        updates.add(update);
+                    }
+                    addChat(chats, chat, selfId);
+                } else if ("read.update".equals(type)) {
+                    if (!data.has("chatId") || !data.has("lastReadId")) {
+                        continue;
+                    }
+                    PrivateChat chat = chatsById.get(data.get("chatId").getAsLong());
+                    if (chat == null) {
+                        needResync = true;
+                        continue;
+                    }
+                    long userId = data.has("userId") && !data.get("userId").isJsonNull()
+                            ? data.get("userId").getAsLong() : 0L;
+                    int lastReadId = data.get("lastReadId").getAsInt();
+                    if (!"dm".equals(chat.getKind())) {
+                        if (userId == selfId) {
+                            TL_update.TL_updateReadChannelInbox update = new TL_update.TL_updateReadChannelInbox();
+                            update.channel_id = chat.getId();
+                            update.max_id = lastReadId;
+                            update.still_unread_count = 0;
+                            update.pts = pts;
+                            updates.add(update);
+                        } else {
+                            TL_update.TL_updateReadChannelOutbox update = new TL_update.TL_updateReadChannelOutbox();
+                            update.channel_id = chat.getId();
+                            update.max_id = lastReadId;
+                            updates.add(update);
+                        }
+                    } else if (userId == selfId) {
+                        TL_update.TL_updateReadHistoryInbox update = new TL_update.TL_updateReadHistoryInbox();
+                        update.peer = peer(chat);
+                        update.max_id = lastReadId;
+                        update.still_unread_count = 0;
+                        update.pts = pts;
+                        update.pts_count = 1;
+                        updates.add(update);
+                    } else {
+                        TL_update.TL_updateReadHistoryOutbox update = new TL_update.TL_updateReadHistoryOutbox();
+                        update.peer = peer(chat);
+                        update.max_id = lastReadId;
+                        update.pts = pts;
+                        update.pts_count = 1;
+                        updates.add(update);
+                    }
+                    addChat(chats, chat, selfId);
+                } else if ("joinRequest.update".equals(type)) {
+                    if (!data.has("chatId")) {
+                        continue;
+                    }
+                    long chatId = data.get("chatId").getAsLong();
+                    try {
+                        PrivateChatDetail detail = client.getChatDetail(chatId);
+                        List<PrivateJoinRequest> requests = detail.getJoinRequests();
+                        ArrayList<Long> recent = new ArrayList<>();
+                        int pending = 0;
+                        if (requests != null) {
+                            pending = requests.size();
+                            for (PrivateJoinRequest item : requests) {
+                                if (item != null && item.getUser() != null) {
+                                    recent.add(item.getUser().getId());
+                                    addUser(users, item.getUser(), selfId);
+                                }
+                            }
+                        }
+                        TL_update.TL_updatePendingJoinRequests update = new TL_update.TL_updatePendingJoinRequests();
+                        TLRPC.TL_peerChannel peer = new TLRPC.TL_peerChannel();
+                        peer.channel_id = chatId;
+                        update.peer = peer;
+                        update.requests_pending = pending;
+                        update.recent_requesters = recent;
+                        updates.add(update);
+                    } catch (Throwable ignored) {
+                        // The user may have lost admin access since this event was
+                        // logged. The current dialog list is authoritative.
+                    }
+                    needResync = true;
+                } else if ("chat.new".equals(type) || "chat.update".equals(type)) {
+                    if (data.has("chat") && data.get("chat").isJsonObject()) {
+                        PrivateChat chat = gson.fromJson(data.get("chat"), PrivateChat.class);
+                        if (chat != null) {
+                            addChat(chats, chat, selfId);
+                            addUser(users, chat.getPeer(), selfId);
+                            addUser(users, self, selfId);
+                        }
+                    }
+                    needResync = true;
+                } else {
+                    // Chat removal/membership changes do not have a suitable
+                    // Telegram update; refresh dialogs after the difference state
+                    // has been persisted.
+                    needResync = true;
+                }
+            }
+        }
+        int current = diff.getPts();
+        int next = Math.max(request.pts, diff.getNextPts());
+        TLRPC.TL_updates_state state = new TLRPC.TL_updates_state();
+        state.pts = diff.getHasMore() ? next : current;
+        state.date = (int) diff.getDate();
+        state.qts = 0;
+        state.seq = 1;
+        state.unread_count = 0;
+        TLRPC.updates_Difference res;
+        if (diff.getHasMore()) {
+            TLRPC.TL_updates_differenceSlice slice = new TLRPC.TL_updates_differenceSlice();
+            slice.intermediate_state = state;
+            res = slice;
+        } else {
+            TLRPC.TL_updates_difference full = new TLRPC.TL_updates_difference();
+            full.state = state;
+            res = full;
+        }
+        res.new_messages = new ArrayList<>();
+        res.new_encrypted_messages = new ArrayList<>();
+        res.other_updates = updates;
+        res.chats = chats;
+        res.users = users;
+        if (needResync) {
+            MygramRealtime.onDifferenceResync(account);
+        }
+        return res;
     }
 
     private static TLRPC.Update newMessageUpdate(PrivateChat chat, TLRPC.TL_message message) {
