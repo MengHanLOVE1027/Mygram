@@ -14,7 +14,7 @@ use serde_json::{json, Value};
 use crate::auth::{auth_from_headers, require_admin, require_super_admin, AuthUser};
 use crate::error::{ApiError, ApiResult};
 use crate::repo::{
-    audit_config_json, chat_json, fetch_user, member_ids, now_ms, user_json, write_audit_log,
+    audit_config_json, chat_json, fetch_user, member_ids, now_ms, user_json, user_json_full, write_audit_log,
 };
 use crate::AppState;
 
@@ -23,7 +23,7 @@ fn auth(state: &AppState, headers: &HeaderMap, conn: &Connection) -> ApiResult<A
 }
 
 fn admin_json_row(_conn: &Connection, row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
-    let mut out = user_json(row)?;
+    let mut out = user_json_full(row)?;
     let id: i64 = row.get("id")?;
     out["isBanned"] = json!(row.get::<_, i64>("is_banned").unwrap_or(0) != 0);
     out["lastLoginAt"] = json!(row.get::<_, Option<i64>>("last_login_at").unwrap_or(None));
@@ -134,9 +134,10 @@ pub async fn patch_admin_user(
         }
         _ => old_hash,
     };
+    let revoke_sessions = new_banned || password_changed;
     conn.execute(
-        "UPDATE users SET is_admin = ?1, is_super_admin = ?2, is_banned = ?3, display_name = ?4, password_hash = ?5 WHERE id = ?6",
-        params![new_admin as i64, new_super as i64, new_banned as i64, display_name, password_hash, uid],
+        "UPDATE users SET is_admin = ?1, is_super_admin = ?2, is_banned = ?3, display_name = ?4, password_hash = ?5, auth_version = auth_version + ?6 WHERE id = ?7",
+        params![new_admin as i64, new_super as i64, new_banned as i64, display_name, password_hash, revoke_sessions as i64, uid],
     )?;
     write_audit_log(
         &conn,
@@ -157,7 +158,23 @@ pub async fn patch_admin_user(
         .query_row(params![uid], |r| admin_json_row(&conn, r))
         .optional()?
         .ok_or_else(|| ApiError::not_found("user not found"))?;
+    drop(stmt);
+    if revoke_sessions {
+        let reason = if new_banned { "account_disabled" } else { "password_changed" };
+        state.emit(vec![uid], json!({ "type": "session.revoked", "data": { "reason": reason } }));
+    }
     Ok(Json(json!({ "user": user })))
+}
+
+fn require_audit_scope(conn: &Connection, kind: &str) -> ApiResult<()> {
+    let config = audit_config_json(conn)?;
+    if kind == "dm" && !config["adminViewDm"].as_bool().unwrap_or(true) {
+        return Err(ApiError::forbidden("admin view of direct messages is disabled"));
+    }
+    if (kind == "group" || kind == "channel") && !config["adminViewGroupChats"].as_bool().unwrap_or(true) {
+        return Err(ApiError::forbidden("admin view of groups/channels is disabled"));
+    }
+    Ok(())
 }
 
 fn chat_list(
@@ -293,6 +310,11 @@ pub async fn admin_chat_detail(
     let conn = state.db.lock().unwrap();
     let auth = auth(&state, &headers, &conn)?;
     require_admin(&auth)?;
+    let kind: Option<String> = conn
+        .query_row("SELECT kind FROM chats WHERE id = ?1", params![id], |r| r.get(0))
+        .optional()?;
+    let Some(kind) = kind else { return Err(ApiError::not_found("chat not found")); };
+    require_audit_scope(&conn, &kind)?;
     let Some(mut chat) = chat_json(&conn, id, auth.id)? else {
         return Err(ApiError::not_found("chat not found"));
     };
@@ -443,12 +465,14 @@ pub async fn add_chat_member(
     let auth = auth(&state, &headers, &conn)?;
     require_admin(&auth)?;
     let kind: Option<String> = conn.query_row("SELECT kind FROM chats WHERE id = ?1", params![id], |r| r.get(0)).optional()?;
-    if kind.is_none() {
-        return Err(ApiError::not_found("chat not found"));
+    let Some(kind) = kind else { return Err(ApiError::not_found("chat not found")); };
+    if kind == "dm" {
+        return Err(ApiError::bad_request("cannot add members to a direct chat"));
     }
     if fetch_user(&conn, req.user_id)?.is_none() {
         return Err(ApiError::not_found("user not found"));
     }
+    let existing = member_ids(&conn, id)?;
     conn.execute(
         "INSERT OR IGNORE INTO chat_members (chat_id, user_id, role, joined_at) VALUES (?1, ?2, 'member', ?3)",
         params![id, req.user_id, now_ms()],
@@ -456,6 +480,13 @@ pub async fn add_chat_member(
     write_audit_log(&conn, Some(auth.id), "admin.chat.member.add", &format!("chat:{id} user:{}", req.user_id));
     if let Some(chat) = chat_json(&conn, id, req.user_id)? {
         state.emit(vec![req.user_id], json!({ "type": "chat.new", "data": { "chat": chat } }));
+    }
+    // Existing participants (including an idempotently re-added user) need to
+    // see the updated member list immediately instead of waiting for a reload.
+    for uid in existing.into_iter().filter(|uid| *uid != req.user_id) {
+        if let Some(chat) = chat_json(&conn, id, uid)? {
+            state.emit(vec![uid], json!({ "type": "chat.update", "data": { "chat": chat } }));
+        }
     }
     Ok(Json(json!({ "ok": true })))
 }
@@ -477,7 +508,17 @@ pub async fn remove_chat_member(
     }
     conn.execute("DELETE FROM chat_members WHERE chat_id = ?1 AND user_id = ?2", params![id, uid])?;
     write_audit_log(&conn, Some(auth.id), "admin.chat.member.remove", &format!("chat:{id} user:{uid}"));
+    let remaining = member_ids(&conn, id)?;
+    let mut updates = Vec::new();
+    for other in remaining {
+        if let Some(chat) = chat_json(&conn, id, other)? {
+            updates.push((other, chat));
+        }
+    }
     drop(conn);
+    for (other, chat) in updates {
+        state.emit(vec![other], json!({ "type": "chat.update", "data": { "chat": chat } }));
+    }
     state.emit(vec![uid], json!({ "type": "chat.deleted", "data": { "chatId": id } }));
     Ok(Json(json!({ "ok": true })))
 }
@@ -600,12 +641,7 @@ pub async fn audit_chat_messages(
         .query_row("SELECT kind FROM chats WHERE id = ?1", params![cid], |r| r.get(0))
         .optional()?;
     let Some(kind) = kind else { return Err(ApiError::not_found("chat not found")); };
-    if kind == "dm" && !config["adminViewDm"].as_bool().unwrap_or(true) {
-        return Err(ApiError::forbidden("admin view of direct messages is disabled"));
-    }
-    if (kind == "group" || kind == "channel") && !config["adminViewGroupChats"].as_bool().unwrap_or(true) {
-        return Err(ApiError::forbidden("admin view of groups/channels is disabled"));
-    }
+    require_audit_scope(&conn, &kind)?;
     let show_deleted = config["adminViewDeleted"].as_bool().unwrap_or(true);
     let limit = q.limit.unwrap_or(100).clamp(1, 200);
     let before = q.before_id.unwrap_or(i64::MAX);
@@ -789,6 +825,7 @@ pub async fn admin_media_list(
     let offset = q.offset.unwrap_or(0).max(0);
     let search = q.q.unwrap_or_default().trim().to_string();
     let kind = q.kind.unwrap_or_default().trim().to_ascii_lowercase();
+    let config = audit_config_json(&conn)?;
     let mut clauses = vec!["1 = 1".to_string()];
     let mut args: Vec<SqlValue> = Vec::new();
     if !search.is_empty() {
@@ -805,6 +842,12 @@ pub async fn admin_media_list(
         "apk" => clauses.push("(m.mime LIKE '%android.package%' OR lower(m.filename) LIKE '%.apk')".into()),
         "file" => clauses.push("m.mime NOT LIKE 'image/%' AND m.mime NOT LIKE 'video/%' AND m.mime NOT LIKE 'audio/%' AND m.mime NOT LIKE '%android.package%' AND lower(m.filename) NOT LIKE '%.apk'".into()),
         _ => {}
+    }
+    if !config["adminViewDm"].as_bool().unwrap_or(true) {
+        clauses.push("NOT EXISTS (SELECT 1 FROM messages mm JOIN chats cc ON cc.id = mm.chat_id WHERE (mm.media_id = m.id OR mm.video_media_id = m.id) AND cc.kind = 'dm')".into());
+    }
+    if !config["adminViewGroupChats"].as_bool().unwrap_or(true) {
+        clauses.push("NOT EXISTS (SELECT 1 FROM messages mm JOIN chats cc ON cc.id = mm.chat_id WHERE (mm.media_id = m.id OR mm.video_media_id = m.id) AND cc.kind IN ('group','channel'))".into());
     }
     let where_sql = clauses.join(" AND ");
     let total: i64 = conn.query_row(
@@ -883,6 +926,8 @@ pub async fn admin_delete_media(
         .optional()?;
     let Some((filename, mime, path, size)) = row else { return Err(ApiError::not_found("media not found")); };
     conn.execute("UPDATE messages SET media_id = NULL WHERE media_id = ?1", params![id])?;
+    conn.execute("UPDATE messages SET video_media_id = NULL WHERE video_media_id = ?1", params![id])?;
+    conn.execute("UPDATE users SET avatar_media_id = NULL WHERE avatar_media_id = ?1", params![id])?;
     conn.execute("DELETE FROM media WHERE id = ?1", params![id])?;
     let _ = std::fs::remove_file(&path);
     write_audit_log(&conn, Some(auth.id), "admin.media.delete", &format!("media:{id} name:{filename} bytes:{size} mime:{mime}"));
@@ -1013,4 +1058,34 @@ pub async fn admin_overview(
         },
         "time": now_ms()
     })))
+}
+
+/// Moderator inbox for persisted user reports. Kept separate from the audit
+/// log so reports cannot be silently acknowledged and forgotten by clients.
+pub async fn admin_reports(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> ApiResult<Json<Value>> {
+    let conn = state.db.lock().unwrap();
+    let auth = auth(&state, &headers, &conn)?;
+    require_admin(&auth)?;
+    let mut stmt = conn.prepare(
+        "SELECT r.id, r.reporter_id, u.username, r.peer_id, r.message_ids, r.option_hex, r.comment, r.status, r.created_at          FROM reports r LEFT JOIN users u ON u.id = r.reporter_id ORDER BY r.id DESC LIMIT 500",
+    )?;
+    let reports: Vec<Value> = stmt.query_map([], |r| {
+        let ids_raw: String = r.get(4)?;
+        let ids: Value = serde_json::from_str(&ids_raw).unwrap_or_else(|_| json!([]));
+        Ok(json!({
+            "id": r.get::<_, i64>(0)?,
+            "reporterId": r.get::<_, i64>(1)?,
+            "reporterUsername": r.get::<_, Option<String>>(2)?,
+            "peerId": r.get::<_, i64>(3)?,
+            "messageIds": ids,
+            "optionHex": r.get::<_, String>(5)?,
+            "comment": r.get::<_, String>(6)?,
+            "status": r.get::<_, String>(7)?,
+            "createdAt": r.get::<_, i64>(8)?
+        }))
+    })?.filter_map(|x| x.ok()).collect();
+    Ok(Json(json!({ "reports": reports })))
 }

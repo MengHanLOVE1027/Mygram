@@ -255,6 +255,7 @@ public final class MygramRealtime {
                 case "message.new":
                 case "message.edit":
                 case "message.delete":
+                case "scheduled.delete":
                 case "message.reactions":
                 case "message.pin":
                 case "chat.new":
@@ -378,6 +379,9 @@ public final class MygramRealtime {
                 break;
             case "message.delete":
                 handleDeleteMessage(data, pts);
+                break;
+            case "scheduled.delete":
+                handleScheduledDelete(data, pts);
                 break;
             case "message.reactions":
                 handleReactionUpdate(data, pts);
@@ -525,7 +529,7 @@ public final class MygramRealtime {
                 return;
             }
             deliveredMax.put(chatId, source.getId());
-            TLRPC.TL_message tl = MygramRequestRouter.message(source, chat, selfId);
+            TLRPC.Message tl = MygramRequestRouter.message(source, chat, selfId);
             ArrayList<TLRPC.Update> updates = new ArrayList<>();
             if (!"dm".equals(chat.getKind())) {
                 TL_update.TL_updateNewChannelMessage update = new TL_update.TL_updateNewChannelMessage();
@@ -572,7 +576,7 @@ public final class MygramRealtime {
                 retryPts(pts, true);
                 return;
             }
-            TLRPC.TL_message tl = MygramRequestRouter.message(source, chat, selfId);
+            TLRPC.Message tl = MygramRequestRouter.message(source, chat, selfId);
             ArrayList<TLRPC.Update> updates = new ArrayList<>();
             if (!"dm".equals(chat.getKind())) {
                 TL_update.TL_updateEditChannelMessage update = new TL_update.TL_updateEditChannelMessage();
@@ -634,6 +638,33 @@ public final class MygramRealtime {
         });
     }
 
+    private void handleScheduledDelete(JsonObject data, int pts) {
+        if (!data.has("chatId") || !data.has("messageId")) {
+            finishPts(pts, false);
+            return;
+        }
+        long chatId = data.get("chatId").getAsLong();
+        int messageId = data.get("messageId").getAsInt();
+        Utilities.globalQueue.postRunnable(() -> {
+            if (stopped) {
+                return;
+            }
+            PrivateChat chat = chatFor(chatId);
+            if (chat == null) {
+                finishPts(pts, true);
+                return;
+            }
+            TL_update.TL_updateDeleteScheduledMessages update = new TL_update.TL_updateDeleteScheduledMessages();
+            update.peer = MygramRequestRouter.peer(chat);
+            update.messages.add(messageId);
+            ArrayList<TLRPC.Update> updates = new ArrayList<>();
+            updates.add(update);
+            ArrayList<TLRPC.Chat> chats = new ArrayList<>();
+            MygramRequestRouter.addChat(chats, chat, UserConfig.getInstance(account).getClientUserId());
+            applyPtsUpdates(updates, new ArrayList<>(), chats, pts);
+        });
+    }
+
     private void handleReactionUpdate(JsonObject data, int pts) {
         if (!data.has("chatId") || !data.has("message")) {
             finishPts(pts, false);
@@ -653,7 +684,7 @@ public final class MygramRealtime {
                 retryPts(pts, true);
                 return;
             }
-            TLRPC.TL_message tl = MygramRequestRouter.message(source, chat, selfId);
+            TLRPC.Message tl = MygramRequestRouter.message(source, chat, selfId);
             org.telegram.tgnet.tl.TL_update.TL_updateMessageReactions update = new org.telegram.tgnet.tl.TL_update.TL_updateMessageReactions();
             update.peer = MygramRequestRouter.peer(chat);
             update.msg_id = (int) source.getId();

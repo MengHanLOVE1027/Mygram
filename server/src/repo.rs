@@ -85,7 +85,14 @@ pub fn init_db(conn: &Connection) -> rusqlite::Result<()> {
             deleted_by INTEGER,
             version INTEGER NOT NULL DEFAULT 1,
             ttl_seconds INTEGER NOT NULL DEFAULT 0,
-            expires_at INTEGER
+            expires_at INTEGER,
+            forward_from_chat_id INTEGER,
+            forward_from_message_id INTEGER,
+            forward_from_name TEXT NOT NULL DEFAULT '',
+            forward_date INTEGER NOT NULL DEFAULT 0,
+            forward_author TEXT NOT NULL DEFAULT '',
+            silent INTEGER NOT NULL DEFAULT 0,
+            scheduled_at INTEGER NOT NULL DEFAULT 0
         );
         CREATE INDEX IF NOT EXISTS idx_msg_chat ON messages(chat_id, id DESC);
         CREATE UNIQUE INDEX IF NOT EXISTS idx_msg_client
@@ -155,6 +162,16 @@ pub fn init_db(conn: &Connection) -> rusqlite::Result<()> {
             created_at INTEGER NOT NULL
         );
         CREATE INDEX IF NOT EXISTS idx_audit_logs_created ON audit_logs(id DESC);
+
+        CREATE TABLE IF NOT EXISTS chat_admin_log (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            chat_id INTEGER NOT NULL,
+            actor_id INTEGER NOT NULL,
+            action TEXT NOT NULL,
+            payload TEXT NOT NULL DEFAULT '{}',
+            created_at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_chat_admin_log_chat ON chat_admin_log(chat_id, id DESC);
 
         CREATE TABLE IF NOT EXISTS user_sync_state (
             user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
@@ -297,9 +314,135 @@ pub fn init_db(conn: &Connection) -> rusqlite::Result<()> {
             chat_id INTEGER NOT NULL,
             user_id INTEGER NOT NULL,
             created_at INTEGER NOT NULL,
+            link TEXT NOT NULL DEFAULT '',
             PRIMARY KEY(chat_id, user_id)
+        );
+        CREATE TABLE IF NOT EXISTS chat_invites (
+            chat_id INTEGER NOT NULL,
+            link TEXT NOT NULL,
+            token TEXT NOT NULL UNIQUE,
+            admin_id INTEGER NOT NULL,
+            date INTEGER NOT NULL,
+            start_date INTEGER NOT NULL DEFAULT 0,
+            expire_date INTEGER NOT NULL DEFAULT 0,
+            usage_limit INTEGER NOT NULL DEFAULT 0,
+            request_needed INTEGER NOT NULL DEFAULT 0,
+            title TEXT NOT NULL DEFAULT '',
+            revoked INTEGER NOT NULL DEFAULT 0,
+            permanent INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY(chat_id, link)
+        );
+        CREATE TABLE IF NOT EXISTS chat_invite_importers (
+            chat_id INTEGER NOT NULL,
+            link TEXT NOT NULL,
+            user_id INTEGER NOT NULL,
+            date INTEGER NOT NULL,
+            approved_by INTEGER NOT NULL DEFAULT 0,
+            about TEXT NOT NULL DEFAULT '',
+            PRIMARY KEY(chat_id, link, user_id)
+        );
+        CREATE TABLE IF NOT EXISTS message_hidden (
+            user_id INTEGER NOT NULL,
+            message_id INTEGER NOT NULL,
+            hidden_at INTEGER NOT NULL,
+            PRIMARY KEY(user_id, message_id)
+        );
+        CREATE TABLE IF NOT EXISTS forum_topics (
+            chat_id INTEGER NOT NULL,
+            id INTEGER NOT NULL,
+            title TEXT NOT NULL,
+            icon_color INTEGER NOT NULL DEFAULT 0,
+            icon_emoji_id INTEGER NOT NULL DEFAULT 0,
+            creator_id INTEGER NOT NULL,
+            created_at INTEGER NOT NULL,
+            closed INTEGER NOT NULL DEFAULT 0,
+            hidden INTEGER NOT NULL DEFAULT 0,
+            pinned INTEGER NOT NULL DEFAULT 0,
+            pin_order INTEGER NOT NULL DEFAULT 0,
+            top_message_id INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (chat_id, id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_forum_topics_chat ON forum_topics(chat_id, pinned DESC, pin_order);
+        CREATE TABLE IF NOT EXISTS privacy_rules (
+            user_id INTEGER NOT NULL,
+            key TEXT NOT NULL,
+            rules_json TEXT NOT NULL,
+            updated_at INTEGER NOT NULL,
+            PRIMARY KEY(user_id, key)
+        );
+        CREATE TABLE IF NOT EXISTS reports (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            reporter_id INTEGER NOT NULL,
+            peer_id INTEGER NOT NULL,
+            message_ids TEXT NOT NULL DEFAULT '[]',
+            option_hex TEXT NOT NULL DEFAULT '',
+            comment TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT 'open',
+            created_at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_reports_created ON reports(created_at DESC);
+        CREATE TABLE IF NOT EXISTS saved_media (
+            user_id INTEGER NOT NULL,
+            kind TEXT NOT NULL,
+            media_id INTEGER NOT NULL,
+            created_at INTEGER NOT NULL,
+            PRIMARY KEY(user_id, kind, media_id)
+        );
+        CREATE TABLE IF NOT EXISTS user_blocks (
+            blocker_id INTEGER NOT NULL,
+            blocked_id INTEGER NOT NULL,
+            created_at INTEGER NOT NULL,
+            PRIMARY KEY(blocker_id, blocked_id)
+        );
+        CREATE TABLE IF NOT EXISTS dialog_filters (
+            user_id INTEGER NOT NULL,
+            filter_id INTEGER NOT NULL,
+            position INTEGER NOT NULL,
+            title TEXT NOT NULL,
+            emoticon TEXT,
+            color INTEGER,
+            title_noanimate INTEGER NOT NULL DEFAULT 0,
+            contacts INTEGER NOT NULL DEFAULT 0,
+            non_contacts INTEGER NOT NULL DEFAULT 0,
+            groups INTEGER NOT NULL DEFAULT 0,
+            broadcasts INTEGER NOT NULL DEFAULT 0,
+            bots INTEGER NOT NULL DEFAULT 0,
+            exclude_muted INTEGER NOT NULL DEFAULT 0,
+            exclude_read INTEGER NOT NULL DEFAULT 0,
+            exclude_archived INTEGER NOT NULL DEFAULT 0,
+            include_peers TEXT NOT NULL DEFAULT '[]',
+            exclude_peers TEXT NOT NULL DEFAULT '[]',
+            pinned_peers TEXT NOT NULL DEFAULT '[]',
+            updated_at INTEGER NOT NULL,
+            PRIMARY KEY(user_id, filter_id)
         );",
     )?;
+    let request_cols: Vec<String> = conn.prepare("PRAGMA table_info(chat_join_requests)")?
+        .query_map([], |row| row.get::<_, String>(1))?
+        .filter_map(Result::ok)
+        .collect();
+    if !request_cols.iter().any(|c| c == "link") {
+        conn.execute("ALTER TABLE chat_join_requests ADD COLUMN link TEXT NOT NULL DEFAULT ''", [])?;
+    }
+    let message_cols: Vec<String> = conn.prepare("PRAGMA table_info(messages)")?
+        .query_map([], |row| row.get::<_, String>(1))?
+        .filter_map(Result::ok)
+        .collect();
+    for (name, ddl) in [
+        ("forward_from_chat_id", "INTEGER"),
+        ("forward_from_message_id", "INTEGER"),
+        ("forward_from_name", "TEXT NOT NULL DEFAULT ''"),
+        ("forward_date", "INTEGER NOT NULL DEFAULT 0"),
+        ("forward_author", "TEXT NOT NULL DEFAULT ''"),
+        ("silent", "INTEGER NOT NULL DEFAULT 0"),
+        ("scheduled_at", "INTEGER NOT NULL DEFAULT 0"),
+        ("topic_id", "INTEGER NOT NULL DEFAULT 0"),
+        ("topic_action", "TEXT NOT NULL DEFAULT ''"),
+    ] {
+        if !message_cols.iter().any(|c| c == name) {
+            conn.execute(&format!("ALTER TABLE messages ADD COLUMN {name} {ddl}"), [])?;
+        }
+    }
     let now = now_ms();
     conn.execute(
         "INSERT OR IGNORE INTO audit_settings (id, updated_at) VALUES (1, ?1)",
@@ -325,7 +468,20 @@ pub fn ensure_sync_state(conn: &Connection, user_id: i64) -> rusqlite::Result<i6
     )
 }
 
+/// Public representation used in member lists, user lookups, chats and invite data.
+/// Private contact/profile fields are deliberately omitted here.
 pub fn user_json(row: &Row<'_>) -> rusqlite::Result<Value> {
+    let mut out = user_json_full(row)?;
+    if let Some(obj) = out.as_object_mut() {
+        obj.remove("email");
+        obj.remove("phone");
+        obj.remove("birthday");
+    }
+    Ok(out)
+}
+
+/// Full representation, only for the authenticated user's own session/profile endpoints.
+pub fn user_json_full(row: &Row<'_>) -> rusqlite::Result<Value> {
     let id: i64 = row.get("id")?;
     let username: String = row.get("username")?;
     let email: Option<String> = row.get("email")?;
@@ -365,6 +521,15 @@ pub fn fetch_user(conn: &Connection, id: i64) -> rusqlite::Result<Option<Value>>
     let mut rows = stmt.query(params![id])?;
     match rows.next()? {
         Some(row) => Ok(Some(user_json(row)?)),
+        None => Ok(None),
+    }
+}
+
+pub fn fetch_self_user(conn: &Connection, id: i64) -> rusqlite::Result<Option<Value>> {
+    let mut stmt = conn.prepare("SELECT * FROM users WHERE id = ?1")?;
+    let mut rows = stmt.query(params![id])?;
+    match rows.next()? {
+        Some(row) => Ok(Some(user_json_full(row)?)),
         None => Ok(None),
     }
 }
@@ -658,6 +823,15 @@ pub fn message_json(conn: &Connection, message_id: i64, include_versions: bool) 
         "version": version,
         "pinned": r.get::<_, i64>("pinned").unwrap_or(0) != 0,
         "pinnedAt": r.get::<_, Option<i64>>("pinned_at").unwrap_or(None),
+        "forwardFromChatId": r.get::<_, Option<i64>>("forward_from_chat_id").unwrap_or(None),
+        "forwardFromMessageId": r.get::<_, Option<i64>>("forward_from_message_id").unwrap_or(None),
+        "forwardFromName": r.get::<_, String>("forward_from_name").unwrap_or_default(),
+        "forwardDate": r.get::<_, i64>("forward_date").unwrap_or(0),
+        "forwardAuthor": r.get::<_, String>("forward_author").unwrap_or_default(),
+        "silent": r.get::<_, i64>("silent").unwrap_or(0) != 0,
+        "scheduledAt": r.get::<_, i64>("scheduled_at").unwrap_or(0),
+        "topicId": r.get::<_, i64>("topic_id").unwrap_or(0),
+        "topicAction": r.get::<_, String>("topic_action").unwrap_or_default(),
         "reactions": reactions_json(conn, id)?
     });
     if let Ok(kind) = conn.query_row("SELECT kind FROM chats WHERE id = ?1", params![chat_id], |r| r.get::<_, String>(0)) {
@@ -734,7 +908,7 @@ pub fn chat_json(conn: &Connection, chat_id: i64, viewer_id: i64) -> rusqlite::R
         .unwrap_or(0);
     let unread: i64 = if role.is_some() {
         conn.query_row(
-            "SELECT COUNT(*) FROM messages WHERE chat_id = ?1 AND deleted_at IS NULL AND id > ?2 AND sender_id != ?3 AND (expires_at IS NULL OR expires_at > ?4)",
+            "SELECT COUNT(*) FROM messages WHERE chat_id = ?1 AND deleted_at IS NULL AND id > ?2 AND sender_id != ?3 AND (expires_at IS NULL OR expires_at > ?4) AND (scheduled_at = 0 OR scheduled_at <= ?4)",
             params![id, last_read_id, viewer_id, now_ts],
             |x| x.get(0),
         )?
@@ -762,7 +936,7 @@ pub fn chat_json(conn: &Connection, chat_id: i64, viewer_id: i64) -> rusqlite::R
         .unwrap_or(0);
     let last_message_id: Option<i64> = conn
         .query_row(
-            "SELECT id FROM messages WHERE chat_id = ?1 AND deleted_at IS NULL AND (expires_at IS NULL OR expires_at > ?2) ORDER BY id DESC LIMIT 1",
+            "SELECT id FROM messages WHERE chat_id = ?1 AND deleted_at IS NULL AND (expires_at IS NULL OR expires_at > ?2) AND (scheduled_at = 0 OR scheduled_at <= ?2) ORDER BY id DESC LIMIT 1",
             params![id, now_ts],
             |x| x.get(0),
         )
@@ -842,12 +1016,40 @@ pub fn chat_json(conn: &Connection, chat_id: i64, viewer_id: i64) -> rusqlite::R
     Ok(Some(out))
 }
 
+/// Strip member-only fields from a chat record that is being returned to a
+/// non-member (public channel preview/search). Admin serializers intentionally
+/// keep using the full chat record after passing their own authorisation.
+pub fn redact_public_chat(mut out: Value) -> Value {
+    out["lastMessage"] = Value::Null;
+    out["myRights"] = json!({});
+    out["myBannedRights"] = json!({});
+    out["lastReadId"] = json!(0);
+    out["peerLastReadId"] = json!(0);
+    out["peerLastReadAt"] = json!(0);
+    out["unreadCount"] = json!(0);
+    if let Some(obj) = out.as_object_mut() {
+        for key in ["settings", "defaultBannedRights", "wallpaper", "discussionChatId"] {
+            obj.remove(key);
+        }
+    }
+    out
+}
+
 pub fn write_audit_log(conn: &Connection, actor_id: Option<i64>, action: &str, detail: &str) {
     let actor = actor_id.map(|v| v.to_string()).unwrap_or_else(|| "-".to_string());
     crate::log::info("AUDIT", format!("actor={} action={} detail={}", actor, action, detail));
     let _ = conn.execute(
         "INSERT INTO audit_logs (actor_id, action, detail, created_at) VALUES (?1, ?2, ?3, ?4)",
         params![actor_id, action, detail, now_ms()],
+    );
+}
+
+/// Append a structured, chat-scoped administrator event for channels and supergroups.
+/// The detail is intentionally JSON so the protocol adapter can build typed TL events.
+pub fn write_chat_admin_event(conn: &Connection, chat_id: i64, actor_id: i64, action: &str, payload: Value) {
+    let _ = conn.execute(
+        "INSERT INTO chat_admin_log (chat_id, actor_id, action, payload, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![chat_id, actor_id, action, payload.to_string(), now_ms()],
     );
 }
 

@@ -79,6 +79,7 @@ async fn handle_socket(
         let conn = state.db.lock().unwrap();
         let _ = conn.execute("UPDATE users SET last_seen_at = ?1 WHERE id = ?2", params![now_ms(), uid]);
     }
+    *state.online.lock().unwrap().entry(uid).or_insert(0) += 1;
     let peers = presence_peers(&state, uid);
     state.emit(peers.clone(), json!({ "type": "presence", "data": { "userId": uid, "online": true } }));
     let _ = send_json(&mut socket, json!({ "type": "hello", "data": { "userId": uid, "time": now_ms() } })).await;
@@ -145,6 +146,16 @@ async fn handle_socket(
         }
     }
 
+    {
+        let mut online = state.online.lock().unwrap();
+        if let Some(count) = online.get_mut(&uid) {
+            if *count <= 1 {
+                online.remove(&uid);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
     crate::log::info("WS", format!("disconnected user_id={}", uid));
     state.emit(peers, json!({ "type": "presence", "data": { "userId": uid, "online": false } }));
     let conn = state.db.lock().unwrap();

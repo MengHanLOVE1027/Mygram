@@ -18,9 +18,9 @@ use crate::auth::{auth_from_headers, issue_device_token, issue_token, AuthUser};
 use crate::error::{ApiError, ApiResult};
 use crate::repo::{
     chat_json, chat_settings, clean_rights, default_admin_rights, default_chat_settings,
-    effective_admin_rights, effective_banned_rights, fetch_user, has_admin_right, media_json,
+    effective_admin_rights, effective_banned_rights, fetch_user, fetch_self_user, has_admin_right, media_json,
     member_ids, member_role, message_json, now_ms, parse_rights, save_chat_settings, user_json,
-    write_audit_log, ADMIN_RIGHT_KEYS, BANNED_RIGHT_KEYS,
+    write_audit_log, write_chat_admin_event, ADMIN_RIGHT_KEYS, BANNED_RIGHT_KEYS,
 };
 use crate::AppState;
 
@@ -118,7 +118,7 @@ fn is_view_banned(conn: &Connection, chat_id: i64, user_id: i64) -> rusqlite::Re
 }
 
 /// Members with the view-messages restriction must not receive chat data.
-fn ensure_member_can_view(conn: &Connection, chat_id: i64, user_id: i64) -> ApiResult<String> {
+pub(crate) fn ensure_member_can_view(conn: &Connection, chat_id: i64, user_id: i64) -> ApiResult<String> {
     let role = member_role(conn, chat_id, user_id)?
         .ok_or_else(|| ApiError::forbidden("not a member"))?;
     if role != "owner" && role != "admin" && is_view_banned(conn, chat_id, user_id)? {
@@ -291,7 +291,7 @@ pub async fn register(
         params![username, email, phone, display_name, hash, is_first as i64, is_first as i64, now],
     )?;
     let uid = conn.last_insert_rowid();
-    let user = fetch_user(&conn, uid)?.ok_or_else(|| ApiError::internal("user disappeared"))?;
+    let user = fetch_self_user(&conn, uid)?.ok_or_else(|| ApiError::internal("user disappeared"))?;
     crate::log::info("AUTH", format!("register ok uid={} username={}", uid, username));
     write_audit_log(&conn, Some(uid), "user.register", &username);
     let token = issue_token(&state.secret, uid, 0);
@@ -338,7 +338,7 @@ pub async fn login(State(state): State<AppState>, Json(req): Json<LoginReq>) -> 
         return Err(ApiError::forbidden("account has been disabled by administrator"));
     }
     conn.execute("UPDATE users SET last_seen_at = ?1, last_login_at = ?1 WHERE id = ?2", params![now_ms(), uid])?;
-    let user = fetch_user(&conn, uid)?.ok_or_else(|| ApiError::internal("user disappeared"))?;
+    let user = fetch_self_user(&conn, uid)?.ok_or_else(|| ApiError::internal("user disappeared"))?;
     crate::log::info("AUTH", format!("login ok uid={} username={}", uid, user.get("username").and_then(|v| v.as_str()).unwrap_or("-")));
     let token = issue_token(&state.secret, uid, auth_version);
     Ok(Json(json!({ "user": user, "token": token })))
@@ -445,7 +445,7 @@ pub async fn change_password(
     }
     tx.execute(LEGACY_E2EE_KEYS_SQL, params![auth.id])?;
     let version: i64 = tx.query_row("SELECT auth_version FROM users WHERE id = ?1", params![auth.id], |r| r.get(0))?;
-    let user = fetch_user(&tx, auth.id)?.ok_or_else(|| ApiError::not_found("user not found"))?;
+    let user = fetch_self_user(&tx, auth.id)?.ok_or_else(|| ApiError::not_found("user not found"))?;
     write_audit_log(&tx, Some(auth.id), "user.password_change", &auth.username);
     tx.commit()?;
     drop(conn);
@@ -651,7 +651,7 @@ pub async fn revoke_device(
 pub async fn get_me(State(state): State<AppState>, headers: HeaderMap) -> ApiResult<Json<Value>> {
     let conn = state.db.lock().unwrap();
     let auth = auth_from_headers(&headers, &conn, &state.secret)?;
-    let user = fetch_user(&conn, auth.id)?.ok_or_else(|| ApiError::not_found("user not found"))?;
+    let user = fetch_self_user(&conn, auth.id)?.ok_or_else(|| ApiError::not_found("user not found"))?;
     Ok(Json(user))
 }
 
@@ -672,11 +672,12 @@ pub async fn update_me(
     headers: HeaderMap,
     Json(req): Json<UpdateMeReq>,
 ) -> ApiResult<Json<Value>> {
-    let conn = state.db.lock().unwrap();
+    let mut conn = state.db.lock().unwrap();
     let auth = auth_from_headers(&headers, &conn, &state.secret)?;
+    let tx = conn.transaction()?;
     if let Some(raw) = req.username.as_deref() {
         let username = normalize_username_value(raw)?;
-        let taken: Option<i64> = conn
+        let taken: Option<i64> = tx
             .query_row(
                 "SELECT id FROM users WHERE username = ?1 COLLATE NOCASE AND id <> ?2",
                 params![username, auth.id],
@@ -686,42 +687,44 @@ pub async fn update_me(
         if taken.is_some() {
             return Err(ApiError::conflict("username already taken"));
         }
-        conn.execute("UPDATE users SET username = ?1 WHERE id = ?2", params![username, auth.id])?;
+        tx.execute("UPDATE users SET username = ?1 WHERE id = ?2", params![username, auth.id])?;
     }
     if let Some(name) = req.display_name.as_deref() {
         let name = name.trim();
         if name.len() > 64 {
             return Err(ApiError::bad_request("displayName too long"));
         }
-        let current_username: String = conn
+        let current_username: String = tx
             .query_row("SELECT username FROM users WHERE id = ?1", params![auth.id], |r| r.get(0))
             .unwrap_or_else(|_| auth.username.clone());
         let final_name = if name.is_empty() { current_username } else { name.to_string() };
-        conn.execute("UPDATE users SET display_name = ?1 WHERE id = ?2", params![final_name, auth.id])?;
+        tx.execute("UPDATE users SET display_name = ?1 WHERE id = ?2", params![final_name, auth.id])?;
     }
     if let Some(bio) = req.bio.as_deref() {
         if bio.len() > 255 {
             return Err(ApiError::bad_request("bio too long"));
         }
-        conn.execute("UPDATE users SET bio = ?1 WHERE id = ?2", params![bio.trim(), auth.id])?;
+        tx.execute("UPDATE users SET bio = ?1 WHERE id = ?2", params![bio.trim(), auth.id])?;
     }
     if let Some(media_id) = req.avatar_media_id {
         if media_id <= 0 {
-            conn.execute("UPDATE users SET avatar_media_id = NULL WHERE id = ?1", params![auth.id])?;
+            tx.execute("UPDATE users SET avatar_media_id = NULL WHERE id = ?1", params![auth.id])?;
         } else {
-            let exists: Option<i64> = conn
-                .query_row("SELECT id FROM media WHERE id = ?1", params![media_id], |r| r.get(0))
+            let owner: Option<i64> = tx
+                .query_row("SELECT owner_id FROM media WHERE id = ?1", params![media_id], |r| r.get(0))
                 .optional()?;
-            if exists.is_none() {
-                return Err(ApiError::not_found("media not found"));
+            match owner {
+                None => return Err(ApiError::not_found("media not found")),
+                Some(owner) if owner != auth.id => return Err(ApiError::forbidden("media belongs to another user")),
+                _ => {}
             }
-            conn.execute("UPDATE users SET avatar_media_id = ?1 WHERE id = ?2", params![media_id, auth.id])?;
+            tx.execute("UPDATE users SET avatar_media_id = ?1 WHERE id = ?2", params![media_id, auth.id])?;
         }
     }
     if let Some(raw) = req.email.as_deref() {
         let email = normalize_email_value(raw)?;
         if let Some(ref value) = email {
-            let dup: Option<i64> = conn
+            let dup: Option<i64> = tx
                 .query_row(
                     "SELECT id FROM users WHERE lower(email) = ?1 AND id <> ?2",
                     params![value, auth.id],
@@ -731,15 +734,15 @@ pub async fn update_me(
             if dup.is_some() {
                 return Err(ApiError::conflict("email already registered"));
             }
-            conn.execute("UPDATE users SET email = ?1 WHERE id = ?2", params![value, auth.id])?;
+            tx.execute("UPDATE users SET email = ?1 WHERE id = ?2", params![value, auth.id])?;
         } else {
-            conn.execute("UPDATE users SET email = NULL WHERE id = ?1", params![auth.id])?;
+            tx.execute("UPDATE users SET email = NULL WHERE id = ?1", params![auth.id])?;
         }
     }
     if let Some(raw) = req.phone.as_deref() {
         let phone = normalize_phone_value(raw)?;
         if let Some(ref value) = phone {
-            let dup: Option<i64> = conn
+            let dup: Option<i64> = tx
                 .query_row(
                     "SELECT id FROM users WHERE phone = ?1 AND id <> ?2",
                     params![value, auth.id],
@@ -749,20 +752,21 @@ pub async fn update_me(
             if dup.is_some() {
                 return Err(ApiError::conflict("phone already registered"));
             }
-            conn.execute("UPDATE users SET phone = ?1 WHERE id = ?2", params![value, auth.id])?;
+            tx.execute("UPDATE users SET phone = ?1 WHERE id = ?2", params![value, auth.id])?;
         } else {
-            conn.execute("UPDATE users SET phone = NULL WHERE id = ?1", params![auth.id])?;
+            tx.execute("UPDATE users SET phone = NULL WHERE id = ?1", params![auth.id])?;
         }
     }
     if let Some(raw) = req.birthday.as_deref() {
         let birthday = normalize_birthday_value(raw)?;
         if let Some(ref value) = birthday {
-            conn.execute("UPDATE users SET birthday = ?1 WHERE id = ?2", params![value, auth.id])?;
+            tx.execute("UPDATE users SET birthday = ?1 WHERE id = ?2", params![value, auth.id])?;
         } else {
-            conn.execute("UPDATE users SET birthday = NULL WHERE id = ?1", params![auth.id])?;
+            tx.execute("UPDATE users SET birthday = NULL WHERE id = ?1", params![auth.id])?;
         }
     }
-    let user = fetch_user(&conn, auth.id)?.ok_or_else(|| ApiError::not_found("user not found"))?;
+    tx.commit()?;
+    let user = fetch_self_user(&conn, auth.id)?.ok_or_else(|| ApiError::not_found("user not found"))?;
     Ok(Json(user))
 }
 
@@ -783,9 +787,10 @@ pub async fn search_users(
     if q.is_empty() {
         return Ok(Json(json!({ "users": [] })));
     }
-    let pattern = format!("%{}%", q.replace('%', "").replace('_', ""));
+    let escaped = q.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
+    let pattern = format!("%{escaped}%");
     let mut stmt = conn.prepare(
-        "SELECT * FROM users WHERE username LIKE ?1 OR display_name LIKE ?1 ORDER BY username LIMIT 30",
+        "SELECT * FROM users WHERE username LIKE ?1 ESCAPE '\\' OR display_name LIKE ?1 ESCAPE '\\' ORDER BY username LIMIT 30",
     )?;
     let users: Vec<Value> = stmt
         .query_map(params![pattern], |r| user_json(r))?
@@ -803,6 +808,89 @@ pub async fn get_user(
     let _auth = auth_from_headers(&headers, &conn, &state.secret)?;
     let user = fetch_user(&conn, id)?.ok_or_else(|| ApiError::not_found("user not found"))?;
     Ok(Json(user))
+}
+
+fn assert_dm_not_blocked(conn: &Connection, chat_id: i64, actor_id: i64) -> ApiResult<()> {
+    let kind: String = conn.query_row("SELECT kind FROM chats WHERE id = ?1", params![chat_id], |r| r.get(0))?;
+    if kind != "dm" {
+        return Ok(());
+    }
+    let peer_id: Option<i64> = conn
+        .query_row("SELECT user_id FROM chat_members WHERE chat_id = ?1 AND user_id != ?2 LIMIT 1", params![chat_id, actor_id], |r| r.get(0))
+        .optional()?;
+    let Some(peer_id) = peer_id else { return Ok(()); };
+    let blocked: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM user_blocks WHERE (blocker_id = ?1 AND blocked_id = ?2) OR (blocker_id = ?2 AND blocked_id = ?1))",
+        params![actor_id, peer_id],
+        |r| r.get(0),
+    )?;
+    if blocked {
+        return Err(ApiError::forbidden("you cannot message this user because of a block"));
+    }
+    Ok(())
+}
+
+pub async fn list_blocked(State(state): State<AppState>, headers: HeaderMap) -> ApiResult<Json<Value>> {
+    let conn = state.db.lock().unwrap();
+    let auth = auth_from_headers(&headers, &conn, &state.secret)?;
+    let mut stmt = conn.prepare(
+        "SELECT u.*, b.created_at AS block_created_at FROM user_blocks b JOIN users u ON u.id = b.blocked_id \
+         WHERE b.blocker_id = ?1 ORDER BY b.created_at DESC, b.blocked_id",
+    )?;
+    let rows: Vec<(Value, i64)> = stmt
+        .query_map(params![auth.id], |r| Ok((user_json(r)?, r.get::<_, i64>("block_created_at")?)))?
+        .filter_map(Result::ok)
+        .collect();
+    let blocked: Vec<Value> = rows.iter().map(|(u, at)| json!({"userId": u["id"], "date": at / 1000})).collect();
+    let users: Vec<Value> = rows.into_iter().map(|(u, _)| u).collect();
+    Ok(Json(json!({ "users": users, "blocked": blocked })))
+}
+
+pub async fn block_user(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> ApiResult<Json<Value>> {
+    let conn = state.db.lock().unwrap();
+    let auth = auth_from_headers(&headers, &conn, &state.secret)?;
+    if id == auth.id {
+        return Err(ApiError::bad_request("you cannot block yourself"));
+    }
+    let exists: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM users WHERE id = ?1)", params![id], |r| r.get(0))?;
+    if !exists {
+        return Err(ApiError::not_found("user not found"));
+    }
+    conn.execute(
+        "INSERT OR IGNORE INTO user_blocks (blocker_id, blocked_id, created_at) VALUES (?1, ?2, ?3)",
+        params![auth.id, id, now_ms()],
+    )?;
+    Ok(Json(json!({ "ok": true, "blocked": true })))
+}
+
+pub async fn unblock_user(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> ApiResult<Json<Value>> {
+    let conn = state.db.lock().unwrap();
+    let auth = auth_from_headers(&headers, &conn, &state.secret)?;
+    conn.execute("DELETE FROM user_blocks WHERE blocker_id = ?1 AND blocked_id = ?2", params![auth.id, id])?;
+    Ok(Json(json!({ "ok": true, "blocked": false })))
+}
+
+pub async fn get_block_state(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> ApiResult<Json<Value>> {
+    let conn = state.db.lock().unwrap();
+    let auth = auth_from_headers(&headers, &conn, &state.secret)?;
+    let blocked: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM user_blocks WHERE blocker_id = ?1 AND blocked_id = ?2)",
+        params![auth.id, id],
+        |r| r.get(0),
+    )?;
+    Ok(Json(json!({ "blocked": blocked })))
 }
 
 pub async fn list_chats(State(state): State<AppState>, headers: HeaderMap) -> ApiResult<Json<Value>> {
@@ -840,10 +928,19 @@ pub async fn get_chat(
     if role.is_none() && !(kind == "channel" && has_public_username(&conn, id, username.as_deref())?) {
         return Err(ApiError::forbidden("not a member of this chat"));
     }
+    if role.is_some() && kind != "dm" {
+        // Older chats predate invite links. Materialize their primary link the
+        // first time a member opens the chat so ChatFull can expose it.
+        ensure_permanent_invite(&conn, id)?;
+    }
+    let can_manage_invites = role.is_some() && has_admin_right(&conn, id, auth.id, "inviteUsers")?;
     let can_view_join_requests = role.is_some()
         && (has_admin_right(&conn, id, auth.id, "inviteUsers")?
             || has_admin_right(&conn, id, auth.id, "banUsers")?);
-    let chat = chat_json(&conn, id, auth.id)?.ok_or_else(|| ApiError::not_found("chat not found"))?;
+    let mut chat = chat_json(&conn, id, auth.id)?.ok_or_else(|| ApiError::not_found("chat not found"))?;
+    if role.is_none() {
+        chat = crate::repo::redact_public_chat(chat);
+    }
     let mut members: Vec<Value> = Vec::new();
     let mut bans: Vec<Value> = Vec::new();
     let hide_members = chat["participantsHidden"].as_bool().unwrap_or(false)
@@ -907,12 +1004,42 @@ pub async fn get_chat(
     let mut join_requests = Vec::new();
     if can_view_join_requests {
         let mut stmt = conn.prepare(
-            "SELECT u.*, j.created_at AS request_created_at FROM chat_join_requests j JOIN users u ON u.id = j.user_id WHERE j.chat_id = ?1 ORDER BY j.created_at, j.user_id",
+            "SELECT u.*, j.created_at AS request_created_at, j.link AS request_link FROM chat_join_requests j JOIN users u ON u.id = j.user_id WHERE j.chat_id = ?1 ORDER BY j.created_at, j.user_id",
         )?;
         let rows = stmt.query_map(params![id], |r| {
-            Ok(json!({ "user": user_json(r)?, "createdAt": r.get::<_, i64>("request_created_at")? }))
+            Ok(json!({
+                "user": user_json(r)?,
+                "createdAt": r.get::<_, i64>("request_created_at")?,
+                "link": r.get::<_, String>("request_link").unwrap_or_default()
+            }))
         })?;
         join_requests = rows.filter_map(|x| x.ok()).collect();
+    }
+    let mut invites = Vec::new();
+    let mut invite_importers = Vec::new();
+    if role.is_some() {
+        let mut stmt = conn.prepare("SELECT * FROM chat_invites WHERE chat_id = ?1 ORDER BY date DESC, link")?;
+        let rows = stmt.query_map(params![id], InviteRow::from_row)?;
+        for invite in rows.flatten() {
+            if !can_manage_invites && (invite.revoked || invite_is_expired(&conn, &invite)?) {
+                continue;
+            }
+            invites.push(invite_json(&conn, &invite)?);
+        }
+        if can_manage_invites {
+            let mut stmt = conn.prepare(
+                "SELECT u.*, i.link AS invite_link, i.date AS invite_date, i.approved_by AS invite_approved_by FROM chat_invite_importers i JOIN users u ON u.id = i.user_id WHERE i.chat_id = ?1 ORDER BY i.date DESC, i.user_id",
+            )?;
+            let rows = stmt.query_map(params![id], |r| {
+                Ok(json!({
+                    "user": user_json(r)?,
+                    "link": r.get::<_, String>("invite_link")?,
+                    "date": r.get::<_, i64>("invite_date")?,
+                    "approvedBy": r.get::<_, i64>("invite_approved_by")?
+                }))
+            })?;
+            invite_importers = rows.filter_map(|x| x.ok()).collect();
+        }
     }
     // Encryption keys are kept in a flat list so ordinary members can encrypt
     // to every active device without learning which hidden member owns which
@@ -942,7 +1069,7 @@ pub async fn get_chat(
             }
         }
     }
-    Ok(Json(json!({ "chat": chat, "members": members, "bans": bans, "joinRequests": join_requests, "keyring": keyring })))
+    Ok(Json(json!({ "chat": chat, "members": members, "bans": bans, "joinRequests": join_requests, "invites": invites, "inviteImporters": invite_importers, "keyring": keyring })))
 }
 
 #[derive(Deserialize)]
@@ -1060,6 +1187,7 @@ pub async fn create_chat(
         "INSERT INTO chat_members (chat_id, user_id, role, joined_at) VALUES (?1, ?2, 'owner', ?3)",
         params![cid, auth.id, now],
     )?;
+    ensure_permanent_invite(&conn, cid)?;
     let mut added = vec![auth.id];
     if kind == "group" {
         for uid in req.member_ids.iter().copied() {
@@ -1117,6 +1245,7 @@ pub async fn add_members(
             params![id, uid, now],
         )?;
         if changed > 0 {
+            write_chat_admin_event(&conn, id, auth.id, "participantJoin", json!({ "userId": uid }));
             added.push(uid);
         }
     }
@@ -1158,6 +1287,7 @@ pub async fn remove_member(
     }
     let old_members = member_ids(&conn, id)?;
     conn.execute("DELETE FROM chat_members WHERE chat_id = ?1 AND user_id = ?2", params![id, uid])?;
+    write_chat_admin_event(&conn, id, auth.id, "participantLeave", json!({ "userId": uid }));
     let remaining = member_ids(&conn, id)?;
     state.emit(remaining.clone(), json!({ "type": "member.update", "data": { "chatId": id, "removed": [uid] } }));
     state.emit(vec![uid], json!({ "type": "chat.deleted", "data": { "chatId": id } }));
@@ -1215,10 +1345,13 @@ pub async fn join_channel(
             return Ok(Json(json!({ "ok": true, "pending": true, "chatId": cid, "chat": null })));
         }
     }
-    conn.execute(
+    let joined = conn.execute(
         "INSERT OR IGNORE INTO chat_members (chat_id, user_id, role, joined_at) VALUES (?1, ?2, 'member', ?3)",
         params![cid, auth.id, now],
     )?;
+    if joined > 0 {
+        write_chat_admin_event(&conn, cid, auth.id, "participantJoin", json!({ "userId": auth.id }));
+    }
     let all = member_ids(&conn, cid)?;
     let chat = chat_json(&conn, cid, auth.id)?;
     if let Some(ref c) = chat {
@@ -1251,16 +1384,16 @@ pub async fn decide_join_request(
     {
         return Err(ApiError::forbidden("you do not have permission to manage join requests"));
     }
-    let pending: Option<i64> = conn
+    let pending: Option<(i64, String)> = conn
         .query_row(
-            "SELECT created_at FROM chat_join_requests WHERE chat_id = ?1 AND user_id = ?2",
+            "SELECT created_at, link FROM chat_join_requests WHERE chat_id = ?1 AND user_id = ?2",
             params![id, uid],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
-    if pending.is_none() {
+    let Some((_, pending_link)) = pending else {
         return Err(ApiError::not_found("join request not found"));
-    }
+    };
     if req.approve && is_view_banned(&conn, id, uid)? {
         return Err(ApiError::forbidden("this user is banned from the chat"));
     }
@@ -1268,10 +1401,20 @@ pub async fn decide_join_request(
     conn.execute("DELETE FROM chat_join_requests WHERE chat_id = ?1 AND user_id = ?2", params![id, uid])?;
     let mut chat = Value::Null;
     if req.approve {
-        conn.execute(
+        let joined = conn.execute(
             "INSERT OR IGNORE INTO chat_members (chat_id, user_id, role, joined_at) VALUES (?1, ?2, 'member', ?3)",
             params![id, uid, now],
         )?;
+        if joined > 0 {
+            write_chat_admin_event(&conn, id, auth.id, "participantJoin", json!({ "userId": uid }));
+        }
+        if !pending_link.is_empty() {
+            conn.execute(
+                "INSERT INTO chat_invite_importers (chat_id, link, user_id, date, approved_by) VALUES (?1, ?2, ?3, ?4, ?5) \
+                 ON CONFLICT(chat_id, link, user_id) DO UPDATE SET date = excluded.date, approved_by = excluded.approved_by",
+                params![id, pending_link, uid, now, auth.id],
+            )?;
+        }
         let members = member_ids(&conn, id)?;
         if let Some(c) = chat_json(&conn, id, uid)? {
             chat = c.clone();
@@ -1326,6 +1469,9 @@ pub async fn update_chat(
     if !has_admin_right(&conn, id, auth.id, "changeInfo")? {
         return Err(ApiError::forbidden("you do not have permission to edit chat info"));
     }
+    let prev_title = old_title.clone();
+    let prev_about = old_about.clone();
+    let prev_username = old_username.clone();
     let title = match req.title {
         Some(t) => {
             let t = t.trim().to_string();
@@ -1354,6 +1500,9 @@ pub async fn update_chat(
         }
         None => old_username,
     };
+    let new_title = title.clone();
+    let new_about = about.clone();
+    let new_username = username.clone();
     conn.execute(
         "UPDATE chats SET title = ?1, about = ?2, username = ?3, updated_at = ?4 WHERE id = ?5",
         params![title, about, username, now_ms(), id],
@@ -1365,7 +1514,16 @@ pub async fn update_chat(
             ApiError::from(e)
         }
     })?;
-    write_audit_log(&conn, Some(auth.id), "chat.update", &format!("{kind}:{id}:{title}"));
+    write_audit_log(&conn, Some(auth.id), "chat.update", &format!("{kind}:{id}:{new_title}"));
+    if prev_title != new_title {
+        write_chat_admin_event(&conn, id, auth.id, "title", json!({"prev": prev_title, "new": new_title}));
+    }
+    if prev_about != new_about {
+        write_chat_admin_event(&conn, id, auth.id, "about", json!({"prev": prev_about, "new": new_about}));
+    }
+    if prev_username != new_username {
+        write_chat_admin_event(&conn, id, auth.id, "username", json!({"prev": prev_username, "new": new_username}));
+    }
     let members = member_ids(&conn, id)?;
     for uid in &members {
         if let Some(c) = chat_json(&conn, id, *uid)? {
@@ -1504,7 +1662,7 @@ pub async fn search_channels(
             continue;
         }
         if let Some(c) = chat_json(&conn, cid, auth.id)? {
-            chats.push(c);
+            chats.push(crate::repo::redact_public_chat(c));
         }
     }
     Ok(Json(json!({ "chats": chats })))
@@ -1548,6 +1706,120 @@ pub async fn mark_read(
     Ok(Json(json!({ "ok": true, "lastReadId": actual_read })))
 }
 
+
+#[derive(Deserialize)]
+pub struct MessageViewsReq {
+    pub ids: Vec<i64>,
+}
+
+/// Who has actually read up to this message. The server already records the
+/// highest read message and read time for every member, so this is derived
+/// from that state rather than exposing the private read cursor itself.
+pub async fn message_readers(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((id, mid)): Path<(i64, i64)>,
+) -> ApiResult<Json<Value>> {
+    let conn = state.db.lock().unwrap();
+    let auth = auth_from_headers(&headers, &conn, &state.secret)?;
+    member_role(&conn, id, auth.id)?.ok_or_else(|| ApiError::forbidden("not a member"))?;
+    let sender: Option<i64> = conn
+        .query_row(
+            "SELECT sender_id FROM messages WHERE id = ?1 AND chat_id = ?2",
+            params![mid, id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(sender) = sender else {
+        return Err(ApiError::not_found("message not found"));
+    };
+    let mut readers = Vec::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT user_id, last_read_at FROM chat_members \
+             WHERE chat_id = ?1 AND user_id != ?2 AND last_read_id >= ?3 \
+             ORDER BY last_read_at ASC, user_id ASC",
+        )?;
+        let rows = stmt.query_map(params![id, sender, mid], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+        })?;
+        for row in rows {
+            let (uid, read_at) = row?;
+            if uid != auth.id && !privacy_allows(&conn, uid, auth.id, "TL_inputPrivacyKeyReadReceipts") {
+                continue;
+            }
+            readers.push(json!({ "userId": uid, "date": read_at / 1000 }));
+        }
+    }
+    Ok(Json(json!({ "readers": readers })))
+}
+
+/// Return per-message view/forward counters. Reads are real read cursors and
+/// forwards are real persisted forwarded copies, not fabricated zeroes.
+pub async fn message_views(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Json(req): Json<MessageViewsReq>,
+) -> ApiResult<Json<Value>> {
+    let conn = state.db.lock().unwrap();
+    let auth = auth_from_headers(&headers, &conn, &state.secret)?;
+    member_role(&conn, id, auth.id)?.ok_or_else(|| ApiError::forbidden("not a member"))?;
+    let mut views = Vec::new();
+    for mid in req.ids.iter().take(100) {
+        let sender: Option<i64> = conn
+            .query_row(
+                "SELECT sender_id FROM messages WHERE id = ?1 AND chat_id = ?2",
+                params![mid, id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let mut count: i64 = 0;
+        let mut forwards: i64 = 0;
+        if let Some(sender) = sender {
+            count = conn.query_row(
+                "SELECT COUNT(*) FROM chat_members \
+                 WHERE chat_id = ?1 AND user_id != ?2 AND last_read_id >= ?3",
+                params![id, sender, mid],
+                |r| r.get(0),
+            )?;
+            forwards = conn.query_row(
+                "SELECT COUNT(*) FROM messages \
+                 WHERE forward_from_chat_id = ?1 AND forward_from_message_id = ?2 \
+                   AND deleted_at IS NULL",
+                params![id, mid],
+                |r| r.get(0),
+            )?;
+        }
+        views.push(json!({ "messageId": mid, "views": count, "forwards": forwards }));
+    }
+    Ok(Json(json!({ "views": views })))
+}
+
+/// Number of distinct other members with at least one live WebSocket right now.
+pub async fn chat_onlines(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> ApiResult<Json<Value>> {
+    let (uid, members) = {
+        let conn = state.db.lock().unwrap();
+        let auth = auth_from_headers(&headers, &conn, &state.secret)?;
+        member_role(&conn, id, auth.id)?.ok_or_else(|| ApiError::forbidden("not a member"))?;
+        let visible: Vec<i64> = member_ids(&conn, id)?
+            .into_iter()
+            .filter(|other| *other != auth.id && privacy_allows(&conn, *other, auth.id, "TL_inputPrivacyKeyStatusTimestamp"))
+            .collect();
+        (auth.id, visible)
+    };
+    let online = state.online.lock().unwrap();
+    let count = members
+        .into_iter()
+        .filter(|other| *other != uid && online.get(other).copied().unwrap_or(0) > 0)
+        .count();
+    Ok(Json(json!({ "onlines": count })))
+}
+
 pub async fn typing(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1583,10 +1855,13 @@ pub async fn list_messages(
     let auth = auth_from_headers(&headers, &conn, &state.secret)?;
     ensure_member_can_view(&conn, id, auth.id)?;
     let limit = q.limit.unwrap_or(50).clamp(1, 100);
-    let _ = conn.execute("DELETE FROM messages WHERE expires_at IS NOT NULL AND expires_at <= ?1", params![now_ms()]);
+    let now = now_ms();
+    let _ = conn.execute("DELETE FROM messages WHERE expires_at IS NOT NULL AND expires_at <= ?1", params![now]);
     let total: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM messages WHERE chat_id = ?1 AND deleted_at IS NULL",
-        params![id],
+        "SELECT COUNT(*) FROM messages m WHERE m.chat_id = ?1 AND m.deleted_at IS NULL \
+         AND (m.scheduled_at = 0 OR m.scheduled_at <= ?3) \
+         AND NOT EXISTS (SELECT 1 FROM message_hidden mh WHERE mh.message_id = m.id AND mh.user_id = ?2)",
+        params![id, auth.id, now],
         |r| r.get(0),
     )?;
     let take: Vec<i64>;
@@ -1598,8 +1873,10 @@ pub async fn list_messages(
         let add_offset = q.add_offset.unwrap_or(0);
         let base: i64 = if offset_id > 0 {
             conn.query_row(
-                "SELECT COUNT(*) FROM messages WHERE chat_id = ?1 AND deleted_at IS NULL AND id >= ?2",
-                params![id, offset_id],
+                "SELECT COUNT(*) FROM messages m WHERE m.chat_id = ?1 AND m.deleted_at IS NULL AND m.id >= ?2 \
+                 AND (m.scheduled_at = 0 OR m.scheduled_at <= ?4) \
+                 AND NOT EXISTS (SELECT 1 FROM message_hidden mh WHERE mh.message_id = m.id AND mh.user_id = ?3)",
+                params![id, offset_id, auth.id, now],
                 |r| r.get(0),
             )?
         } else {
@@ -1607,10 +1884,13 @@ pub async fn list_messages(
         };
         let skip = (base + add_offset).max(0);
         let mut stmt = conn.prepare(
-            "SELECT id FROM messages WHERE chat_id = ?1 AND deleted_at IS NULL ORDER BY id DESC LIMIT ?2 OFFSET ?3",
+            "SELECT m.id FROM messages m WHERE m.chat_id = ?1 AND m.deleted_at IS NULL \
+             AND (m.scheduled_at = 0 OR m.scheduled_at <= ?5) \
+             AND NOT EXISTS (SELECT 1 FROM message_hidden mh WHERE mh.message_id = m.id AND mh.user_id = ?4) \
+             ORDER BY m.id DESC LIMIT ?2 OFFSET ?3",
         )?;
         let ids: Vec<i64> = stmt
-            .query_map(params![id, limit + 1, skip], |r| r.get(0))?
+            .query_map(params![id, limit + 1, skip, auth.id, now], |r| r.get(0))?
             .filter_map(|x| x.ok())
             .collect();
         has_more = ids.len() as i64 > limit;
@@ -1618,10 +1898,13 @@ pub async fn list_messages(
     } else {
         let before = q.before_id.unwrap_or(i64::MAX);
         let mut stmt = conn.prepare(
-            "SELECT id FROM messages WHERE chat_id = ?1 AND deleted_at IS NULL AND id < ?2 ORDER BY id DESC LIMIT ?3",
+            "SELECT m.id FROM messages m WHERE m.chat_id = ?1 AND m.deleted_at IS NULL AND m.id < ?2 \
+             AND (m.scheduled_at = 0 OR m.scheduled_at <= ?5) \
+             AND NOT EXISTS (SELECT 1 FROM message_hidden mh WHERE mh.message_id = m.id AND mh.user_id = ?4) \
+             ORDER BY m.id DESC LIMIT ?3",
         )?;
         let ids: Vec<i64> = stmt
-            .query_map(params![id, before, limit + 1], |r| r.get(0))?
+            .query_map(params![id, before, limit + 1, auth.id, now], |r| r.get(0))?
             .filter_map(|x| x.ok())
             .collect();
         has_more = ids.len() as i64 > limit;
@@ -1650,6 +1933,18 @@ pub struct SendMessageReq {
     pub ttl_seconds: Option<i64>,
     pub burn_mode: Option<String>,
     pub view_once: Option<bool>,
+    pub silent: Option<bool>,
+    pub schedule_date: Option<i64>,
+    pub topic_id: Option<i64>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ListTopicMessagesQuery {
+    pub topic_id: Option<i64>,
+    pub limit: Option<i64>,
+    pub offset_id: Option<i64>,
+    pub add_offset: Option<i64>,
 }
 
 pub async fn send_message(
@@ -1662,6 +1957,11 @@ pub async fn send_message(
     let auth = auth_from_headers(&headers, &conn, &state.secret)?;
     let role = ensure_member_can_view(&conn, id, auth.id)?;
     let kind: String = conn.query_row("SELECT kind FROM chats WHERE id = ?1", params![id], |r| r.get(0))?;
+    assert_dm_not_blocked(&conn, id, auth.id)?;
+    let now = now_ms();
+    let silent = req.silent.unwrap_or(false);
+    let schedule_ms = req.schedule_date.unwrap_or(0);
+    let scheduled_at = if schedule_ms > now { schedule_ms } else { 0 };
     if kind == "channel" && role != "owner" && !has_admin_right(&conn, id, auth.id, "postMessages")? {
         return Err(ApiError::forbidden("you do not have permission to post in this channel"));
     }
@@ -1702,8 +2002,8 @@ pub async fn send_message(
         if slow > 0 {
             let last: i64 = conn
                 .query_row(
-                    "SELECT COALESCE(MAX(created_at), 0) FROM messages WHERE chat_id = ?1 AND sender_id = ?2 AND deleted_at IS NULL",
-                    params![id, auth.id],
+                    "SELECT COALESCE(MAX(created_at), 0) FROM messages WHERE chat_id = ?1 AND sender_id = ?2 AND deleted_at IS NULL AND (scheduled_at = 0 OR scheduled_at <= ?3)",
+                    params![id, auth.id, now],
                     |r| r.get(0),
                 )
                 .unwrap_or(0);
@@ -1716,22 +2016,19 @@ pub async fn send_message(
     }
     if let Some(mid) = req.reply_to_id {
         let exists: Option<i64> = conn
-            .query_row("SELECT id FROM messages WHERE id = ?1 AND chat_id = ?2", params![mid, id], |r| r.get(0))
+            .query_row("SELECT id FROM messages WHERE id = ?1 AND chat_id = ?2 AND deleted_at IS NULL AND (scheduled_at = 0 OR scheduled_at <= ?3)", params![mid, id, now], |r| r.get(0))
             .optional()?;
         if exists.is_none() {
             return Err(ApiError::bad_request("replyToId not found in this chat"));
         }
     }
-    if let Some(mid) = req.media_id {
-        let exists: Option<i64> = conn.query_row("SELECT id FROM media WHERE id = ?1", params![mid], |r| r.get(0)).optional()?;
-        if exists.is_none() {
-            return Err(ApiError::bad_request("mediaId not found"));
-        }
-    }
-    if let Some(mid) = req.video_media_id {
-        let exists: Option<i64> = conn.query_row("SELECT id FROM media WHERE id = ?1", params![mid], |r| r.get(0)).optional()?;
-        if exists.is_none() {
-            return Err(ApiError::bad_request("videoMediaId not found"));
+    for (mid, label) in [(req.media_id, "mediaId"), (req.video_media_id, "videoMediaId")] {
+        let Some(mid) = mid else { continue };
+        let owner: Option<i64> = conn.query_row("SELECT owner_id FROM media WHERE id = ?1", params![mid], |r| r.get(0)).optional()?;
+        match owner {
+            None => return Err(ApiError::bad_request(format!("{label} not found"))),
+            Some(owner) if owner != auth.id => return Err(ApiError::forbidden(format!("{label} belongs to another user"))),
+            _ => {}
         }
     }
     if let Some(cid) = req.client_msg_id.as_deref() {
@@ -1747,15 +2044,33 @@ pub async fn send_message(
             return Ok((StatusCode::OK, Json(msg)));
         }
     }
-    let now = now_ms();
     let chat_ttl: i64 = conn.query_row("SELECT ttl_period FROM chats WHERE id = ?1", params![id], |r| r.get(0)).unwrap_or(0);
     let ttl_seconds = req.ttl_seconds.unwrap_or(0).max(0);
     let effective_ttl = if ttl_seconds > 0 { ttl_seconds } else { chat_ttl.max(0) };
-    let expires_at: Option<i64> = if effective_ttl > 0 { Some(now + effective_ttl * 1000) } else { None };
+    let mut topic_id = req.topic_id.unwrap_or(0).max(0);
+    if kind == "dm" || topic_id == 1 {
+        topic_id = 0;
+    }
+    if topic_id > 1 {
+        let is_forum = chat_settings(&conn, id)?.get("forum").and_then(Value::as_bool).unwrap_or(false);
+        if is_forum {
+            let topic: Option<i64> = conn
+                .query_row("SELECT closed FROM forum_topics WHERE chat_id = ?1 AND id = ?2 AND hidden = 0", params![id, topic_id], |r| r.get(0))
+                .optional()?;
+            let Some(closed) = topic else { return Err(ApiError::bad_request("topic not found")); };
+            if closed != 0 && role == "member" && !has_admin_right(&conn, id, auth.id, "manageTopics")? {
+                return Err(ApiError::forbidden("this topic is closed"));
+            }
+        } else {
+            return Err(ApiError::bad_request("topics are not enabled in this chat"));
+        }
+    }
+    let delivery_base = if scheduled_at > 0 { scheduled_at } else { now };
+    let expires_at: Option<i64> = if effective_ttl > 0 { Some(delivery_base + effective_ttl * 1000) } else { None };
     conn.execute(
-        "INSERT INTO messages (chat_id, sender_id, type, text, media_id, video_media_id, reply_to_id, grouped_id, client_msg_id, created_at, ttl_seconds, expires_at) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
-        params![id, auth.id, msg_type, text, req.media_id, req.video_media_id, req.reply_to_id, req.grouped_id, req.client_msg_id, now, effective_ttl, expires_at],
+        "INSERT INTO messages (chat_id, sender_id, type, text, media_id, video_media_id, reply_to_id, grouped_id, client_msg_id, created_at, ttl_seconds, expires_at, silent, scheduled_at, topic_id) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+        params![id, auth.id, msg_type, text, req.media_id, req.video_media_id, req.reply_to_id, req.grouped_id, req.client_msg_id, now, effective_ttl, expires_at, silent, scheduled_at, topic_id],
     )?;
     let mid = conn.last_insert_rowid();
     crate::log::info(
@@ -1766,11 +2081,15 @@ pub async fn send_message(
         "INSERT INTO message_versions (message_id, version, text, editor_id, created_at) VALUES (?1, 1, ?2, ?3, ?4)",
         params![mid, text, auth.id, now],
     )?;
-    conn.execute("UPDATE chats SET updated_at = ?1 WHERE id = ?2", params![now, id])?;
+    if scheduled_at == 0 {
+        conn.execute("UPDATE chats SET updated_at = ?1 WHERE id = ?2", params![now, id])?;
+    }
     let msg = message_json(&conn, mid, false)?.ok_or_else(|| ApiError::internal("message disappeared"))?;
-    let members = member_ids(&conn, id)?;
-    let payload = json!({ "type": "message.new", "data": { "chatId": id, "message": msg } });
-    state.emit(members.clone(), payload);
+    if scheduled_at == 0 {
+        let members = member_ids(&conn, id)?;
+        let payload = json!({ "type": "message.new", "data": { "chatId": id, "message": msg } });
+        state.emit(members.clone(), payload);
+    }
     Ok((StatusCode::CREATED, Json(msg)))
 }
 
@@ -1803,6 +2122,138 @@ pub async fn set_chat_ttl(
     Ok(Json(chat))
 }
 
+
+pub async fn list_scheduled(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> ApiResult<Json<Value>> {
+    let conn = state.db.lock().unwrap();
+    let auth = auth_from_headers(&headers, &conn, &state.secret)?;
+    ensure_member_can_view(&conn, id, auth.id)?;
+    let now = now_ms();
+    let ids: Vec<i64> = {
+        let mut stmt = conn.prepare(
+            "SELECT id FROM messages WHERE chat_id = ?1 AND sender_id = ?2 AND deleted_at IS NULL \
+             AND scheduled_at > ?3 ORDER BY scheduled_at ASC, id ASC",
+        )?;
+        let rows = stmt.query_map(params![id, auth.id, now], |r| r.get(0))?;
+        rows.filter_map(|x| x.ok()).collect()
+    };
+    let mut messages = Vec::new();
+    for mid in ids {
+        if let Some(msg) = message_json(&conn, mid, false)? {
+            messages.push(msg);
+        }
+    }
+    Ok(Json(json!({ "messages": messages })))
+}
+
+#[derive(Deserialize)]
+pub struct ScheduledSendReq {
+    pub ids: Vec<i64>,
+}
+
+pub async fn send_scheduled_now(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Json(req): Json<ScheduledSendReq>,
+) -> ApiResult<Json<Value>> {
+    let conn = state.db.lock().unwrap();
+    let auth = auth_from_headers(&headers, &conn, &state.secret)?;
+    ensure_member_can_view(&conn, id, auth.id)?;
+    let now = now_ms();
+    let mut sent = Vec::new();
+    for mid in req.ids {
+        let exists: Option<i64> = conn
+            .query_row(
+                "SELECT id FROM messages WHERE id = ?1 AND chat_id = ?2 AND sender_id = ?3 \
+                 AND deleted_at IS NULL AND scheduled_at > ?4",
+                params![mid, id, auth.id, now],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(mid) = exists else { continue };
+        conn.execute(
+            "UPDATE messages SET scheduled_at = 0, created_at = ?1 WHERE id = ?2",
+            params![now, mid],
+        )?;
+        if let Some(msg) = message_json(&conn, mid, false)? {
+            sent.push(msg);
+        }
+    }
+    let members = member_ids(&conn, id)?;
+    drop(conn);
+    for msg in &sent {
+        let mid = msg.get("id").and_then(Value::as_i64).unwrap_or(0);
+        state.emit(
+            members.clone(),
+            json!({ "type": "message.new", "data": { "chatId": id, "message": msg } }),
+        );
+        state.emit(
+            vec![auth.id],
+            json!({ "type": "scheduled.delete", "data": { "chatId": id, "messageId": mid } }),
+        );
+    }
+    Ok(Json(json!({ "messages": sent })))
+}
+
+/// Publish scheduled messages whose delivery time has arrived. The database
+/// update is the claim, so a concurrent call cannot emit the same message twice.
+pub fn deliver_due_scheduled(state: &AppState) {
+    let now = now_ms();
+    let mut due: Vec<(i64, i64, Value)> = Vec::new();
+    {
+        let Ok(conn) = state.db.lock() else { return };
+        let ids: Vec<i64> = {
+            let Ok(mut stmt) = conn.prepare(
+                "SELECT id FROM messages WHERE scheduled_at > 0 AND scheduled_at <= ?1 \
+                 AND deleted_at IS NULL ORDER BY scheduled_at ASC, id ASC LIMIT 50",
+            ) else {
+                return;
+            };
+            let Ok(rows) = stmt.query_map(params![now], |r| r.get(0)) else { return };
+            rows.filter_map(|x| x.ok()).collect()
+        };
+        for mid in ids {
+            let claimed = conn
+                .execute(
+                    "UPDATE messages SET scheduled_at = 0, created_at = ?1 \
+                     WHERE id = ?2 AND scheduled_at > 0 AND scheduled_at <= ?1 AND deleted_at IS NULL",
+                    params![now, mid],
+                )
+                .unwrap_or(0);
+            if claimed != 1 {
+                continue;
+            }
+            if let Ok(Some(msg)) = message_json(&conn, mid, false) {
+                let chat_id = msg.get("chatId").and_then(Value::as_i64).unwrap_or(0);
+                if chat_id > 0 {
+                    due.push((chat_id, mid, msg));
+                }
+            }
+        }
+    }
+    for (chat_id, mid, msg) in due {
+        let members = {
+            let Ok(conn) = state.db.lock() else { return };
+            member_ids(&conn, chat_id).unwrap_or_default()
+        };
+        let sender_id = msg.get("senderId").and_then(Value::as_i64).unwrap_or(0);
+        state.emit(
+            members,
+            json!({ "type": "message.new", "data": { "chatId": chat_id, "message": msg } }),
+        );
+        if sender_id > 0 {
+            state.emit(
+                vec![sender_id],
+                json!({ "type": "scheduled.delete", "data": { "chatId": chat_id, "messageId": mid } }),
+            );
+        }
+    }
+}
+
 #[derive(Deserialize)]
 pub struct EditMessageReq {
     pub text: String,
@@ -1819,6 +2270,18 @@ pub async fn get_message(
         .ok_or_else(|| ApiError::not_found("message not found"))?;
     let chat_id = msg.get("chatId").and_then(|v| v.as_i64()).unwrap_or(0);
     ensure_member_can_view(&conn, chat_id, auth.id)?;
+    let hidden: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM message_hidden WHERE user_id = ?1 AND message_id = ?2)",
+        params![auth.id, mid], |r| r.get(0),
+    )?;
+    if hidden {
+        return Err(ApiError::not_found("message not found"));
+    }
+    let scheduled_at = msg.get("scheduledAt").and_then(Value::as_i64).unwrap_or(0);
+    let sender_id = msg.get("senderId").and_then(Value::as_i64).unwrap_or(0);
+    if scheduled_at > now_ms() && sender_id != auth.id {
+        return Err(ApiError::not_found("message not found"));
+    }
     Ok(Json(msg))
 }
 
@@ -1830,27 +2293,33 @@ pub async fn edit_message(
 ) -> ApiResult<Json<Value>> {
     let conn = state.db.lock().unwrap();
     let auth = auth_from_headers(&headers, &conn, &state.secret)?;
-    let row: Option<(i64, i64, Option<i64>, i64)> = conn
+    let row: Option<(i64, i64, Option<i64>, i64, i64)> = conn
         .query_row(
-            "SELECT chat_id, sender_id, deleted_at, version FROM messages WHERE id = ?1",
+            "SELECT chat_id, sender_id, deleted_at, version, scheduled_at FROM messages WHERE id = ?1",
             params![mid],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )
         .optional()?;
-    let Some((chat_id, sender_id, deleted_at, version)) = row else {
+    let Some((chat_id, sender_id, deleted_at, version, scheduled_at)) = row else {
         return Err(ApiError::not_found("message not found"));
     };
     if deleted_at.is_some() {
         return Err(ApiError::bad_request("message was deleted"));
     }
     member_role(&conn, chat_id, auth.id)?.ok_or_else(|| ApiError::forbidden("not a member"))?;
-    if sender_id != auth.id && !has_admin_right(&conn, chat_id, auth.id, "editMessages")? {
+    let was_scheduled = scheduled_at > now_ms();
+    if was_scheduled && sender_id != auth.id {
+        return Err(ApiError::forbidden("only the sender can edit a scheduled message"));
+    }
+    if !was_scheduled && sender_id != auth.id && !has_admin_right(&conn, chat_id, auth.id, "editMessages")? {
         return Err(ApiError::forbidden("you do not have permission to edit this message"));
     }
     let text = req.text;
     if text.trim().is_empty() || text.len() > 100_000 {
         return Err(ApiError::bad_request("invalid text"));
     }
+    let kind: String = conn.query_row("SELECT kind FROM chats WHERE id = ?1", params![chat_id], |r| r.get(0))?;
+    let previous_snapshot = message_json(&conn, mid, false)?;
     let now = now_ms();
     let next_version = version + 1;
     conn.execute(
@@ -1862,8 +2331,15 @@ pub async fn edit_message(
         params![mid, next_version, text, auth.id, now],
     )?;
     let msg = message_json(&conn, mid, false)?.ok_or_else(|| ApiError::internal("message disappeared"))?;
-    let members = member_ids(&conn, chat_id)?;
-    state.emit(members, json!({ "type": "message.edit", "data": { "chatId": chat_id, "message": msg } }));
+    if !was_scheduled {
+        if kind != "dm" {
+            if let Some(ref previous) = previous_snapshot {
+                write_chat_admin_event(&conn, chat_id, auth.id, "editMessage", json!({ "prev": previous, "new": msg }));
+            }
+        }
+        let members = member_ids(&conn, chat_id)?;
+        state.emit(members, json!({ "type": "message.edit", "data": { "chatId": chat_id, "message": msg } }));
+    }
     Ok(Json(msg))
 }
 
@@ -1874,25 +2350,31 @@ pub async fn delete_message(
 ) -> ApiResult<Json<Value>> {
     let conn = state.db.lock().unwrap();
     let auth = auth_from_headers(&headers, &conn, &state.secret)?;
-    let row: Option<(i64, i64, Option<i64>)> = conn
+    let row: Option<(i64, i64, Option<i64>, i64)> = conn
         .query_row(
-            "SELECT chat_id, sender_id, deleted_at FROM messages WHERE id = ?1",
+            "SELECT chat_id, sender_id, deleted_at, scheduled_at FROM messages WHERE id = ?1",
             params![mid],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .optional()?;
-    let Some((chat_id, sender_id, deleted_at)) = row else {
+    let Some((chat_id, sender_id, deleted_at, scheduled_at)) = row else {
         return Err(ApiError::not_found("message not found"));
     };
     if deleted_at.is_some() {
         return Ok(Json(json!({ "ok": true })));
     }
     member_role(&conn, chat_id, auth.id)?.ok_or_else(|| ApiError::forbidden("not a member"))?;
-    if sender_id != auth.id && !has_admin_right(&conn, chat_id, auth.id, "deleteMessages")? {
+    let now = now_ms();
+    let was_scheduled = scheduled_at > now;
+    if was_scheduled && sender_id != auth.id {
+        return Err(ApiError::forbidden("only the sender can delete a scheduled message"));
+    }
+    if !was_scheduled && sender_id != auth.id && !has_admin_right(&conn, chat_id, auth.id, "deleteMessages")? {
         return Err(ApiError::forbidden("you do not have permission to delete this message"));
     }
+    let kind: String = conn.query_row("SELECT kind FROM chats WHERE id = ?1", params![chat_id], |r| r.get(0))?;
+    let snapshot = if !was_scheduled { message_json(&conn, mid, false)? } else { None };
     let keep: i64 = conn.query_row("SELECT delete_keep_original FROM audit_settings WHERE id = 1", [], |r| r.get(0))?;
-    let now = now_ms();
     if keep == 0 {
         conn.execute("DELETE FROM message_versions WHERE message_id = ?1", params![mid])?;
         conn.execute(
@@ -1905,13 +2387,236 @@ pub async fn delete_message(
             params![now, auth.id, mid],
         )?;
     }
-    write_audit_log(&conn, Some(auth.id), "message.delete", &format!("chat:{chat_id} msg:{mid} keep:{keep}"));
+    write_audit_log(&conn, Some(auth.id), "message.delete", &format!("chat:{chat_id} msg:{mid} keep:{keep} scheduled:{was_scheduled}"));
+    if !was_scheduled && kind != "dm" {
+        if let Some(message) = snapshot {
+            write_chat_admin_event(&conn, chat_id, auth.id, "deleteMessage", json!({ "message": message }));
+        }
+    }
+    if was_scheduled {
+        return Ok(Json(json!({ "ok": true, "messageId": mid, "deletedAt": now, "scheduled": true })));
+    }
     let members = member_ids(&conn, chat_id)?;
     state.emit(
         members,
         json!({ "type": "message.delete", "data": { "chatId": chat_id, "messageId": mid, "deletedBy": auth.id, "deletedAt": now } }),
     );
     Ok(Json(json!({ "ok": true, "messageId": mid, "deletedAt": now })))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForwardMessageReq {
+    pub message_id: i64,
+    pub text: Option<String>,
+    pub client_msg_id: Option<String>,
+    pub reply_to_id: Option<i64>,
+    pub grouped_id: Option<i64>,
+    pub silent: Option<bool>,
+    pub schedule_date: Option<i64>,
+}
+
+pub async fn forward_message(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Json(req): Json<ForwardMessageReq>,
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    let conn = state.db.lock().unwrap();
+    let auth = auth_from_headers(&headers, &conn, &state.secret)?;
+    let target_role = ensure_member_can_view(&conn, id, auth.id)?;
+    let target_kind: String = conn.query_row("SELECT kind FROM chats WHERE id = ?1", params![id], |r| r.get(0))?;
+    assert_dm_not_blocked(&conn, id, auth.id)?;
+    if target_kind == "channel" && target_role != "owner" && !has_admin_right(&conn, id, auth.id, "postMessages")? {
+        return Err(ApiError::forbidden("you do not have permission to post in this channel"));
+    }
+    let source = message_json(&conn, req.message_id, false)?.ok_or_else(|| ApiError::not_found("source message not found"))?;
+    let source_scheduled = source.get("scheduledAt").and_then(|v| v.as_i64()).unwrap_or(0) > now_ms();
+    if source_scheduled {
+        return Err(ApiError::not_found("source message not found"));
+    }
+    if source.get("isDeleted").and_then(|v| v.as_bool()).unwrap_or(false) {
+        return Err(ApiError::bad_request("source message was deleted"));
+    }
+    let source_chat_id = source.get("chatId").and_then(|v| v.as_i64()).unwrap_or(0);
+    let hidden: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM message_hidden WHERE user_id = ?1 AND message_id = ?2)",
+        params![auth.id, req.message_id], |r| r.get(0),
+    )?;
+    if hidden {
+        return Err(ApiError::not_found("source message not found"));
+    }
+    ensure_member_can_view(&conn, source_chat_id, auth.id)?;
+    let source_chat = chat_json(&conn, source_chat_id, auth.id)?.ok_or_else(|| ApiError::not_found("source chat not found"))?;
+    let source_no_forwards = source.get("noForwards").and_then(|v| v.as_bool()).unwrap_or(false)
+        || source_chat.get("noForwards").and_then(|v| v.as_bool()).unwrap_or(false)
+        || source_chat.get("settings").and_then(|s| s.get("noForwards")).and_then(|v| v.as_bool()).unwrap_or(false);
+    if source_no_forwards {
+        return Err(ApiError::forbidden("forwarding is not allowed in this chat"));
+    }
+    if let Some(cid) = req.client_msg_id.as_deref() {
+        let existing: Option<i64> = conn.query_row(
+            "SELECT id FROM messages WHERE chat_id = ?1 AND sender_id = ?2 AND client_msg_id = ?3",
+            params![id, auth.id, cid], |r| r.get(0),
+        ).optional()?;
+        if let Some(mid) = existing {
+            let msg = message_json(&conn, mid, false)?.ok_or_else(|| ApiError::internal("message disappeared"))?;
+            return Ok((StatusCode::OK, Json(msg)));
+        }
+    }
+    if let Some(mid) = req.reply_to_id {
+        let exists: Option<i64> = conn.query_row(
+            "SELECT id FROM messages WHERE id = ?1 AND chat_id = ?2 AND deleted_at IS NULL AND (scheduled_at = 0 OR scheduled_at <= ?3)",
+            params![mid, id, now_ms()], |r| r.get(0),
+        ).optional()?;
+        if exists.is_none() { return Err(ApiError::bad_request("replyToId not found in this chat")); }
+    }
+    let msg_type = source.get("type").and_then(|v| v.as_str()).unwrap_or("text").to_string();
+    // Captions are end-to-end encrypted for the target chat by the forwarding client.
+    // Derive source metadata and media ids on the server, but accept only the re-encrypted caption.
+    let text = req.text.unwrap_or_default();
+    if text.len() > 100_000 { return Err(ApiError::bad_request("message too long")); }
+    let media_id = source.get("media").and_then(|m| m.get("id")).and_then(|v| v.as_i64());
+    let video_media_id = source.get("videoMediaId").and_then(|v| v.as_i64());
+    if target_kind != "dm" && target_role == "member" {
+        let banned = effective_banned_rights(&conn, id, auth.id)?;
+        let flag = |k: &str| banned.get(k).and_then(|v| v.as_bool()).unwrap_or(false);
+        let denied = if flag("sendMessages") { true } else if media_id.is_none() { flag("sendPlain") } else { flag("sendMedia") };
+        if denied { return Err(ApiError::forbidden("you do not have permission to send this message")); }
+    }
+    let source_kind = source_chat.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+    let source_chat_id = source_chat.get("id").and_then(|v| v.as_i64()).unwrap_or(source_chat_id);
+    let forward_from_chat = if source_kind == "dm" { None } else { Some(source_chat_id) };
+    let forward_from_message = if source_kind == "dm" { None } else { Some(req.message_id) };
+    let forward_from_name = if source_kind == "dm" {
+        source.get("sender").and_then(|s| s.get("displayName")).and_then(|v| v.as_str()).unwrap_or("").to_string()
+    } else {
+        source_chat.get("title").and_then(|v| v.as_str()).unwrap_or("").to_string()
+    };
+    let forward_date = source.get("createdAt").and_then(|v| v.as_i64()).unwrap_or(0);
+    let forward_author = source.get("postAuthor").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let now = now_ms();
+    let silent = req.silent.unwrap_or(false);
+    let schedule_ms = req.schedule_date.unwrap_or(0);
+    let scheduled_at = if schedule_ms > now { schedule_ms } else { 0 };
+    let chat_ttl: i64 = conn.query_row("SELECT ttl_period FROM chats WHERE id = ?1", params![id], |r| r.get(0)).unwrap_or(0);
+    let effective_ttl = chat_ttl.max(0);
+    let delivery_base = if scheduled_at > 0 { scheduled_at } else { now };
+    let expires_at: Option<i64> = if effective_ttl > 0 { Some(delivery_base + effective_ttl * 1000) } else { None };
+    conn.execute(
+        "INSERT INTO messages (chat_id, sender_id, type, text, media_id, video_media_id, reply_to_id, grouped_id, client_msg_id, created_at, ttl_seconds, expires_at, \
+         forward_from_chat_id, forward_from_message_id, forward_from_name, forward_date, forward_author, silent, scheduled_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
+        params![id, auth.id, msg_type, text, media_id, video_media_id, req.reply_to_id, req.grouped_id, req.client_msg_id, now, effective_ttl, expires_at,
+            forward_from_chat, forward_from_message, forward_from_name, forward_date, forward_author, silent, scheduled_at],
+    )?;
+    let mid = conn.last_insert_rowid();
+    conn.execute(
+        "INSERT INTO message_versions (message_id, version, text, editor_id, created_at) VALUES (?1, 1, ?2, ?3, ?4)",
+        params![mid, text, auth.id, now],
+    )?;
+    if scheduled_at == 0 {
+        conn.execute("UPDATE chats SET updated_at = ?1 WHERE id = ?2", params![now, id])?;
+    }
+    let msg = message_json(&conn, mid, false)?.ok_or_else(|| ApiError::internal("message disappeared"))?;
+    if scheduled_at == 0 {
+        let members = member_ids(&conn, id)?;
+        state.emit(members, json!({ "type": "message.new", "data": { "chatId": id, "message": msg } }));
+    }
+    Ok((StatusCode::CREATED, Json(msg)))
+}
+
+pub async fn hide_message(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(mid): Path<i64>,
+) -> ApiResult<Json<Value>> {
+    let conn = state.db.lock().unwrap();
+    let auth = auth_from_headers(&headers, &conn, &state.secret)?;
+    let chat_id: Option<i64> = conn
+        .query_row("SELECT chat_id FROM messages WHERE id = ?1", params![mid], |r| r.get(0))
+        .optional()?;
+    let Some(chat_id) = chat_id else { return Err(ApiError::not_found("message not found")); };
+    member_role(&conn, chat_id, auth.id)?.ok_or_else(|| ApiError::forbidden("not a member"))?;
+    let now = now_ms();
+    conn.execute(
+        "INSERT OR IGNORE INTO message_hidden (user_id, message_id, hidden_at) VALUES (?1, ?2, ?3)",
+        params![auth.id, mid, now],
+    )?;
+    state.emit(
+        vec![auth.id],
+        json!({ "type": "message.delete", "data": { "chatId": chat_id, "messageId": mid, "deletedBy": auth.id, "deletedAt": now, "forUser": auth.id } }),
+    );
+    Ok(Json(json!({ "ok": true, "messageId": mid, "hidden": true })))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClearHistoryQuery {
+    pub max_id: Option<i64>,
+    pub revoke: Option<bool>,
+}
+
+pub async fn clear_history(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Query(q): Query<ClearHistoryQuery>,
+) -> ApiResult<Json<Value>> {
+    let conn = state.db.lock().unwrap();
+    let auth = auth_from_headers(&headers, &conn, &state.secret)?;
+    let role = ensure_member_can_view(&conn, id, auth.id)?;
+    let kind: String = conn.query_row("SELECT kind FROM chats WHERE id = ?1", params![id], |r| r.get(0))?;
+    let max_id = q.max_id.unwrap_or(i64::MAX);
+    let revoke = q.revoke.unwrap_or(false);
+    let now = now_ms();
+    if !revoke {
+        let count = conn.execute(
+            "INSERT OR IGNORE INTO message_hidden (user_id, message_id, hidden_at) \
+             SELECT ?1, m.id, ?2 FROM messages m WHERE m.chat_id = ?3 AND m.id <= ?4 \
+             AND (m.scheduled_at = 0 OR m.scheduled_at <= ?5) \
+             AND NOT EXISTS (SELECT 1 FROM message_hidden mh WHERE mh.user_id = ?1 AND mh.message_id = m.id)",
+            params![auth.id, now, id, max_id, now],
+        )?;
+        return Ok(Json(json!({ "ok": true, "count": count, "upToId": max_id, "revoke": false })));
+    }
+    let can_revoke_all = kind == "dm" || role == "owner" || has_admin_right(&conn, id, auth.id, "deleteMessages")?;
+    if !can_revoke_all {
+        return Err(ApiError::forbidden("you do not have permission to clear the history for everyone"));
+    }
+    let ids: Vec<i64> = {
+        let mut stmt = conn.prepare(
+            "SELECT m.id FROM messages m WHERE m.chat_id = ?1 AND m.deleted_at IS NULL AND m.id <= ?2 \
+             AND (m.scheduled_at = 0 OR m.scheduled_at <= ?3)",
+        )?;
+        let rows = stmt.query_map(params![id, max_id, now], |r| r.get(0))?;
+        rows.filter_map(|x| x.ok()).collect()
+    };
+    let keep: i64 = conn.query_row("SELECT delete_keep_original FROM audit_settings WHERE id = 1", [], |r| r.get(0))?;
+    if keep == 0 {
+        for mid in &ids {
+            conn.execute("DELETE FROM message_versions WHERE message_id = ?1", params![mid])?;
+        }
+        conn.execute(
+            "UPDATE messages SET text = '', media_id = NULL, video_media_id = NULL, deleted_at = ?1, deleted_by = ?2 \
+             WHERE chat_id = ?3 AND deleted_at IS NULL AND id <= ?4 AND (scheduled_at = 0 OR scheduled_at <= ?1)",
+            params![now, auth.id, id, max_id],
+        )?;
+    } else {
+        conn.execute(
+            "UPDATE messages SET deleted_at = ?1, deleted_by = ?2 WHERE chat_id = ?3 AND deleted_at IS NULL AND id <= ?4 AND (scheduled_at = 0 OR scheduled_at <= ?1)",
+            params![now, auth.id, id, max_id],
+        )?;
+    }
+    write_audit_log(&conn, Some(auth.id), "history.clear", &format!("chat:{id} up_to:{max_id} keep:{keep}"));
+    let members = member_ids(&conn, id)?;
+    for mid in &ids {
+        state.emit(
+            members.clone(),
+            json!({ "type": "message.delete", "data": { "chatId": id, "messageId": mid, "deletedBy": auth.id, "deletedAt": now, "forEveryone": true } }),
+        );
+    }
+    Ok(Json(json!({ "ok": true, "count": ids.len(), "upToId": max_id, "revoke": true, "ids": ids })))
 }
 
 pub async fn message_versions(
@@ -2164,6 +2869,16 @@ pub async fn download_media(
             allowed = avatar.is_some();
         }
         if !allowed {
+            allowed = conn
+                .query_row(
+                    "SELECT 1 FROM sticker_installs si JOIN sticker_items it ON it.set_id = si.set_id WHERE si.user_id = ?1 AND it.media_id = ?2 LIMIT 1",
+                    params![auth.id, id],
+                    |_| Ok(()),
+                )
+                .optional()?
+                .is_some();
+        }
+        if !allowed {
             let in_chat: Option<(i64, i64)> = conn
                 .query_row(
                     "SELECT m.chat_id, m.id FROM messages m JOIN chat_members cm ON cm.chat_id = m.chat_id AND cm.user_id = ?1 WHERE m.deleted_at IS NULL AND (m.expires_at IS NULL OR m.expires_at > ?2) AND (m.media_id = ?3 OR m.video_media_id = ?3) LIMIT 1",
@@ -2252,6 +2967,7 @@ pub async fn update_chat_settings(
         return Err(ApiError::forbidden("you do not have permission to change chat settings"));
     }
     let mut settings = chat_settings(&conn, id)?;
+    let old_settings = settings.clone();
     for (key, value) in &patch {
         match key.as_str() {
             "slowMode" => {
@@ -2333,6 +3049,13 @@ pub async fn update_chat_settings(
     }
     save_chat_settings(&conn, id, &settings)?;
     write_audit_log(&conn, Some(auth.id), "chat.settings", &format!("{id}:{patch:?}"));
+    for key in ["slowMode", "noForwards", "signatures", "forum"] {
+        let before = old_settings.get(key).cloned().unwrap_or(Value::Null);
+        let after = settings.get(key).cloned().unwrap_or(Value::Null);
+        if before != after {
+            write_chat_admin_event(&conn, id, auth.id, key, json!({"prev": before, "new": after}));
+        }
+    }
     let members = member_ids(&conn, id)?;
     for uid in &members {
         if let Some(c) = chat_json(&conn, id, *uid)? {
@@ -2341,6 +3064,97 @@ pub async fn update_chat_settings(
     }
     let chat = chat_json(&conn, id, auth.id)?.ok_or_else(|| ApiError::internal("chat disappeared"))?;
     Ok(Json(json!({ "chat": chat })))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdminLogQuery {
+    pub limit: Option<i64>,
+    pub before_id: Option<i64>,
+    pub after_id: Option<i64>,
+    pub q: Option<String>,
+    pub actions: Option<String>,
+    pub actors: Option<String>,
+}
+
+/// Chat-scoped administrator history. Only chat admins (and global admins) may read it.
+/// Detailed records are produced for profile edits and privacy/visibility settings; the
+/// adapter on Android exposes these as native channelAdminLogEvent actions.
+pub async fn chat_admin_log(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Query(query): Query<AdminLogQuery>,
+) -> ApiResult<Json<Value>> {
+    let conn = state.db.lock().unwrap();
+    let auth = auth_from_headers(&headers, &conn, &state.secret)?;
+    let kind: Option<String> = conn
+        .query_row("SELECT kind FROM chats WHERE id = ?1", params![id], |r| r.get(0))
+        .optional()?;
+    let kind = kind.ok_or_else(|| ApiError::not_found("chat not found"))?;
+    if kind == "dm" {
+        return Err(ApiError::bad_request("dm has no admin log"));
+    }
+    let role = member_role(&conn, id, auth.id)?.ok_or_else(|| ApiError::forbidden("not a member"))?;
+    if !(role == "owner" || role == "admin" || auth.is_admin || auth.is_super_admin) {
+        return Err(ApiError::forbidden("administrator rights required to view the admin log"));
+    }
+    let limit = query.limit.unwrap_or(50).clamp(1, 100) as usize;
+    let before_id = query.before_id.filter(|v| *v > 0);
+    let after_id = query.after_id.filter(|v| *v > 0);
+    let needle = query.q.as_deref().unwrap_or("").trim().to_lowercase();
+    let actions: Vec<String> = query
+        .actions
+        .as_deref()
+        .unwrap_or("")
+        .split(',')
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .collect();
+    let actors: Vec<i64> = query
+        .actors
+        .as_deref()
+        .unwrap_or("")
+        .split(',')
+        .filter_map(|v| v.trim().parse::<i64>().ok())
+        .collect();
+    let fetch_limit: i64 = if needle.is_empty() && actions.is_empty() && actors.is_empty() { limit as i64 } else { 500 };
+    let mut stmt = conn.prepare(
+        "SELECT id, actor_id, action, payload, created_at FROM chat_admin_log \
+         WHERE chat_id = ?1 AND (?2 IS NULL OR id < ?2) AND (?3 IS NULL OR id > ?3) \
+         ORDER BY id DESC LIMIT ?4",
+    )?;
+    let rows = stmt.query_map(params![id, before_id, after_id, fetch_limit], |r| {
+        Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, i64>(4)?))
+    })?;
+    let mut events = Vec::new();
+    for row in rows {
+        let (event_id, actor_id, action, payload, created_at) = row?;
+        if !actions.is_empty() && !actions.iter().any(|a| a == &action) {
+            continue;
+        }
+        if !actors.is_empty() && !actors.contains(&actor_id) {
+            continue;
+        }
+        if !needle.is_empty() {
+            let haystack = format!("{} {}", action, payload).to_lowercase();
+            if !haystack.contains(&needle) {
+                continue;
+            }
+        }
+        let payload_value: Value = serde_json::from_str(&payload).unwrap_or_else(|_| json!({}));
+        events.push(json!({
+            "id": event_id,
+            "actorId": actor_id,
+            "action": action,
+            "payload": payload_value,
+            "createdAt": created_at
+        }));
+        if events.len() >= limit {
+            break;
+        }
+    }
+    Ok(Json(json!({ "events": events })))
 }
 
 #[derive(Deserialize)]
@@ -2398,6 +3212,7 @@ pub async fn set_banned(
     let all = member_ids(&conn, id)?;
     if kicked {
         conn.execute("DELETE FROM chat_members WHERE chat_id = ?1 AND user_id = ?2", params![id, uid])?;
+        write_chat_admin_event(&conn, id, auth.id, "participantLeave", json!({ "userId": uid }));
         conn.execute(
             "INSERT INTO chat_bans (chat_id, user_id, rights, until, banned_by, banned_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT(chat_id, user_id) DO UPDATE SET rights = excluded.rights, until = excluded.until, banned_by = excluded.banned_by, banned_at = excluded.banned_at",
             params![id, uid, effective_rights.to_string(), until_ms, auth.id, now],
@@ -2473,11 +3288,12 @@ pub async fn transfer_owner(
     if new_owner == auth.id || member_role(&conn, id, new_owner)?.is_none() {
         return Err(ApiError::bad_request("new owner must be another member of this chat"));
     }
-    let old_rights = effective_admin_rights(&conn, id, auth.id)?;
     let now = now_ms();
+    // Transfer is a handover, not a grant of every administrative right back to
+    // the previous owner. The new owner can explicitly appoint them later.
     conn.execute(
-        "UPDATE chat_members SET role = 'admin', admin_rights = ?1 WHERE chat_id = ?2 AND user_id = ?3",
-        params![old_rights.to_string(), id, auth.id],
+        "UPDATE chat_members SET role = 'admin', admin_rights = '{}' WHERE chat_id = ?1 AND user_id = ?2",
+        params![id, auth.id],
     )?;
     conn.execute(
         "UPDATE chat_members SET role = 'owner', admin_rights = '{}', banned_rights = '{}', ban_until = 0 WHERE chat_id = ?1 AND user_id = ?2",
@@ -2517,26 +3333,32 @@ pub async fn set_reaction(
 ) -> ApiResult<Json<Value>> {
     let conn = state.db.lock().unwrap();
     let auth = auth_from_headers(&headers, &conn, &state.secret)?;
-    let row: Option<(i64, Option<i64>)> = conn
+    let row: Option<(i64, Option<i64>, i64)> = conn
         .query_row(
-            "SELECT chat_id, deleted_at FROM messages WHERE id = ?1",
+            "SELECT chat_id, deleted_at, scheduled_at FROM messages WHERE id = ?1",
             params![mid],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()?;
-    let Some((chat_id, deleted_at)) = row else {
+    let Some((chat_id, deleted_at, scheduled_at)) = row else {
         return Err(ApiError::not_found("message not found"));
     };
     if deleted_at.is_some() {
         return Err(ApiError::bad_request("message was deleted"));
     }
-    let role = member_role(&conn, chat_id, auth.id)?.ok_or_else(|| ApiError::forbidden("not a member"))?;
+    if scheduled_at > now_ms() {
+        return Err(ApiError::bad_request("scheduled messages cannot be reacted to"));
+    }
+    member_role(&conn, chat_id, auth.id)?.ok_or_else(|| ApiError::forbidden("not a member"))?;
     let reaction = req.reaction.unwrap_or_default().trim().to_string();
     if reaction.chars().count() > 32 {
         return Err(ApiError::bad_request("reaction too long"));
     }
+    if !reaction.is_empty() && reaction.chars().all(|c| c.is_ascii_alphanumeric() || c.is_ascii_punctuation()) {
+        return Err(ApiError::bad_request("reaction must be an emoji"));
+    }
     let chat_kind: String = conn.query_row("SELECT kind FROM chats WHERE id = ?1", params![chat_id], |r| r.get(0))?;
-    if chat_kind != "dm" && role == "member" {
+    if chat_kind != "dm" {
         let settings = chat_settings(&conn, chat_id)?;
         if settings["reactionsMode"].as_str() == Some("none") {
             return Err(ApiError::forbidden("reactions are disabled in this chat"));
@@ -2593,18 +3415,21 @@ pub async fn set_pin(
 ) -> ApiResult<Json<Value>> {
     let conn = state.db.lock().unwrap();
     let auth = auth_from_headers(&headers, &conn, &state.secret)?;
-    let row: Option<(i64, Option<i64>)> = conn
+    let row: Option<(i64, Option<i64>, i64)> = conn
         .query_row(
-            "SELECT chat_id, deleted_at FROM messages WHERE id = ?1",
+            "SELECT chat_id, deleted_at, scheduled_at FROM messages WHERE id = ?1",
             params![mid],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()?;
-    let Some((chat_id, deleted_at)) = row else {
+    let Some((chat_id, deleted_at, scheduled_at)) = row else {
         return Err(ApiError::not_found("message not found"));
     };
     if deleted_at.is_some() {
         return Err(ApiError::bad_request("message was deleted"));
+    }
+    if scheduled_at > now_ms() {
+        return Err(ApiError::bad_request("scheduled messages cannot be pinned"));
     }
     member_role(&conn, chat_id, auth.id)?.ok_or_else(|| ApiError::forbidden("not a member"))?;
     let kind: String = conn.query_row("SELECT kind FROM chats WHERE id = ?1", params![chat_id], |r| r.get(0))?;
@@ -2624,10 +3449,1124 @@ pub async fn set_pin(
         )?;
     }
     let msg = message_json(&conn, mid, false)?.ok_or_else(|| ApiError::internal("message disappeared"))?;
+    if kind != "dm" {
+        write_chat_admin_event(&conn, chat_id, auth.id, "pinMessage", json!({ "message": msg, "pinned": req.pinned }));
+    }
     let members = member_ids(&conn, chat_id)?;
     state.emit(
         members,
         json!({ "type": "message.pin", "data": { "chatId": chat_id, "messageId": mid, "pinned": req.pinned, "message": msg } }),
     );
     Ok(Json(msg))
+}
+
+// ───────────────────────── chat invite links ─────────────────────────
+
+#[derive(Clone, Debug)]
+struct InviteRow {
+    chat_id: i64,
+    link: String,
+    token: String,
+    admin_id: i64,
+    date: i64,
+    start_date: i64,
+    expire_date: i64,
+    usage_limit: i64,
+    request_needed: bool,
+    title: String,
+    revoked: bool,
+    permanent: bool,
+}
+
+impl InviteRow {
+    fn from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            chat_id: r.get("chat_id")?,
+            link: r.get("link")?,
+            token: r.get("token")?,
+            admin_id: r.get("admin_id")?,
+            date: r.get("date")?,
+            start_date: r.get("start_date")?,
+            expire_date: r.get("expire_date")?,
+            usage_limit: r.get("usage_limit")?,
+            request_needed: r.get::<_, i64>("request_needed")? != 0,
+            title: r.get("title")?,
+            revoked: r.get::<_, i64>("revoked")? != 0,
+            permanent: r.get::<_, i64>("permanent")? != 0,
+        })
+    }
+}
+
+#[derive(Deserialize)]
+pub struct InviteFilter {
+    pub revoked: Option<bool>,
+}
+
+#[derive(Deserialize)]
+pub struct InviteLinkQuery {
+    pub link: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateInviteReq {
+    #[serde(default)]
+    pub legacy_revoke_permanent: bool,
+    pub expire_date: Option<i64>,
+    pub usage_limit: Option<i64>,
+    pub request_needed: Option<bool>,
+    pub title: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EditInviteReq {
+    pub link: String,
+    pub revoked: Option<bool>,
+    pub expire_date: Option<i64>,
+    pub usage_limit: Option<i64>,
+    pub request_needed: Option<bool>,
+    pub title: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeleteRevokedInvitesReq {
+    #[serde(default)]
+    pub admin_id: i64,
+}
+
+fn normalize_invite_ref(raw: &str) -> Option<String> {
+    let mut s = raw.trim().to_ascii_lowercase();
+    if s.is_empty() {
+        return None;
+    }
+    if let Some(rest) = s.strip_prefix("tg://join?invite=") {
+        s = rest.to_string();
+    } else if let Some(rest) = s.strip_prefix("tg://resolve?invite=") {
+        s = rest.to_string();
+    } else {
+        for prefix in [
+            "https://t.me/+",
+            "http://t.me/+",
+            "https://telegram.me/+",
+            "https://t.me/joinchat/",
+            "http://t.me/joinchat/",
+            "https://telegram.me/joinchat/",
+            "t.me/+",
+            "t.me/joinchat/",
+            "telegram.me/+",
+            "telegram.me/joinchat/",
+        ] {
+            if let Some(rest) = s.strip_prefix(prefix) {
+                s = rest.to_string();
+                break;
+            }
+        }
+        if s.starts_with('+') {
+            s = s[1..].to_string();
+        }
+    }
+    let s = s.split(['?', '#', '/']).next().unwrap_or("").to_string();
+    if !(8..=128).contains(&s.len()) || !s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+        return None;
+    }
+    Some(s)
+}
+
+fn invite_usage(conn: &Connection, inv: &InviteRow) -> rusqlite::Result<(i64, i64)> {
+    let usage: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM chat_invite_importers WHERE chat_id = ?1 AND link = ?2",
+        params![inv.chat_id, inv.link],
+        |r| r.get(0),
+    )?;
+    let requested: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM chat_join_requests WHERE chat_id = ?1 AND link = ?2",
+        params![inv.chat_id, inv.link],
+        |r| r.get(0),
+    )?;
+    Ok((usage, requested))
+}
+
+fn invite_is_expired(conn: &Connection, inv: &InviteRow) -> rusqlite::Result<bool> {
+    if inv.permanent {
+        return Ok(false);
+    }
+    let now = now_ms();
+    if inv.expire_date > 0 && inv.expire_date <= now {
+        return Ok(true);
+    }
+    let (usage, _) = invite_usage(conn, inv)?;
+    Ok(inv.usage_limit > 0 && usage >= inv.usage_limit)
+}
+
+fn invite_json(conn: &Connection, inv: &InviteRow) -> rusqlite::Result<Value> {
+    let (usage, requested) = invite_usage(conn, inv)?;
+    let expired = invite_is_expired(conn, inv)?;
+    Ok(json!({
+        "link": inv.link,
+        "adminId": inv.admin_id,
+        "date": inv.date,
+        "startDate": inv.start_date,
+        "expireDate": inv.expire_date,
+        "usageLimit": inv.usage_limit,
+        "usage": usage,
+        "requested": requested,
+        "revoked": inv.revoked,
+        "permanent": inv.permanent,
+        "requestNeeded": inv.request_needed,
+        "title": inv.title,
+        "expired": expired
+    }))
+}
+
+fn find_invite(conn: &Connection, chat_id: i64, reference: &str) -> rusqlite::Result<Option<InviteRow>> {
+    let Some(token) = normalize_invite_ref(reference) else { return Ok(None); };
+    conn.query_row(
+        "SELECT * FROM chat_invites WHERE chat_id = ?1 AND token = ?2",
+        params![chat_id, token],
+        InviteRow::from_row,
+    )
+    .optional()
+}
+
+fn find_invite_anywhere(conn: &Connection, reference: &str) -> rusqlite::Result<Option<InviteRow>> {
+    let Some(token) = normalize_invite_ref(reference) else { return Ok(None); };
+    conn.query_row(
+        "SELECT * FROM chat_invites WHERE token = ?1",
+        params![token],
+        InviteRow::from_row,
+    )
+    .optional()
+}
+
+fn insert_invite(
+    conn: &Connection,
+    chat_id: i64,
+    admin_id: i64,
+    permanent: bool,
+    expire_date: i64,
+    usage_limit: i64,
+    request_needed: bool,
+    title: &str,
+    now: i64,
+) -> rusqlite::Result<InviteRow> {
+    let mut bytes = [0u8; 16];
+    rand::thread_rng().fill_bytes(&mut bytes);
+    let token = hex::encode(bytes);
+    let link = format!("https://t.me/+{token}");
+    conn.execute(
+        "INSERT INTO chat_invites (chat_id, link, token, admin_id, date, start_date, expire_date, usage_limit, request_needed, title, revoked, permanent) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6, ?7, ?8, ?9, 0, ?10)",
+        params![
+            chat_id,
+            link,
+            token,
+            admin_id,
+            now,
+            if permanent { 0 } else { expire_date },
+            if permanent || request_needed { 0 } else { usage_limit },
+            if permanent { 0 } else if request_needed { 1 } else { 0 },
+            if permanent { "" } else { title },
+            if permanent { 1 } else { 0 }
+        ],
+    )?;
+    find_invite(conn, chat_id, &link)?.ok_or_else(|| rusqlite::Error::QueryReturnedNoRows)
+}
+
+/// Every non-DM chat has one active primary invite link. Existing installations
+/// get theirs lazily when a member first opens the chat.
+fn ensure_permanent_invite(conn: &Connection, chat_id: i64) -> rusqlite::Result<Option<InviteRow>> {
+    let meta: Option<(String, i64)> = conn
+        .query_row("SELECT kind, owner_id FROM chats WHERE id = ?1", params![chat_id], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?;
+    let Some((kind, owner_id)) = meta else { return Ok(None); };
+    if kind == "dm" {
+        return Ok(None);
+    }
+    if let Some(existing) = conn
+        .query_row(
+            "SELECT * FROM chat_invites WHERE chat_id = ?1 AND permanent = 1 AND revoked = 0 LIMIT 1",
+            params![chat_id],
+            InviteRow::from_row,
+        )
+        .optional()?
+    {
+        return Ok(Some(existing));
+    }
+    let now = now_ms();
+    Ok(Some(insert_invite(conn, chat_id, owner_id, true, 0, 0, false, "", now)?))
+}
+
+fn replace_permanent_invite(conn: &Connection, chat_id: i64, admin_id: i64, now: i64) -> rusqlite::Result<(Option<InviteRow>, InviteRow)> {
+    let old = conn
+        .query_row(
+            "SELECT * FROM chat_invites WHERE chat_id = ?1 AND permanent = 1 AND revoked = 0 ORDER BY date DESC LIMIT 1",
+            params![chat_id],
+            InviteRow::from_row,
+        )
+        .optional()?;
+    conn.execute(
+        "UPDATE chat_invites SET revoked = 1 WHERE chat_id = ?1 AND permanent = 1 AND revoked = 0",
+        params![chat_id],
+    )?;
+    let new = insert_invite(conn, chat_id, admin_id, true, 0, 0, false, "", now)?;
+    let old = match old {
+        Some(row) => find_invite(conn, chat_id, &row.link)?,
+        None => None,
+    };
+    Ok((old, new))
+}
+
+fn invite_error_expired() -> ApiError {
+    ApiError::new(StatusCode::GONE, "INVITE_HASH_EXPIRED", "invite link has expired or was revoked")
+}
+
+fn invite_chat_kind(conn: &Connection, chat_id: i64) -> ApiResult<String> {
+    let kind: Option<String> = conn
+        .query_row("SELECT kind FROM chats WHERE id = ?1", params![chat_id], |r| r.get(0))
+        .optional()?;
+    let kind = kind.ok_or_else(|| ApiError::not_found("chat not found"))?;
+    if kind == "dm" {
+        return Err(ApiError::bad_request("direct messages do not have invite links"));
+    }
+    Ok(kind)
+}
+
+fn require_invite_manager(conn: &Connection, chat_id: i64, user_id: i64) -> ApiResult<()> {
+    invite_chat_kind(conn, chat_id)?;
+    let role = member_role(conn, chat_id, user_id)?.ok_or_else(|| ApiError::forbidden("not a member"))?;
+    if role == "owner" || has_admin_right(conn, chat_id, user_id, "inviteUsers")? {
+        Ok(())
+    } else {
+        Err(ApiError::forbidden("you do not have permission to manage invite links"))
+    }
+}
+
+fn validate_invite_title(title: Option<&str>) -> ApiResult<String> {
+    let value = title.unwrap_or("").trim().to_string();
+    if value.chars().count() > 32 {
+        return Err(ApiError::bad_request("invite title must be at most 32 characters"));
+    }
+    Ok(value)
+}
+
+pub async fn list_chat_invites(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Query(filter): Query<InviteFilter>,
+) -> ApiResult<Json<Value>> {
+    let conn = state.db.lock().unwrap();
+    let auth = auth_from_headers(&headers, &conn, &state.secret)?;
+    require_invite_manager(&conn, id, auth.id)?;
+    let mut stmt = conn.prepare("SELECT * FROM chat_invites WHERE chat_id = ?1 ORDER BY date DESC, link")?;
+    let rows = stmt.query_map(params![id], InviteRow::from_row)?;
+    let mut invites = Vec::new();
+    for inv in rows.flatten() {
+        if filter.revoked.is_some_and(|wanted| wanted != inv.revoked) {
+            continue;
+        }
+        invites.push(invite_json(&conn, &inv)?);
+    }
+    Ok(Json(json!({ "invites": invites })))
+}
+
+pub async fn create_chat_invite(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Json(req): Json<CreateInviteReq>,
+) -> ApiResult<Json<Value>> {
+    let conn = state.db.lock().unwrap();
+    let auth = auth_from_headers(&headers, &conn, &state.secret)?;
+    require_invite_manager(&conn, id, auth.id)?;
+    let now = now_ms();
+    let mut out;
+    if req.legacy_revoke_permanent {
+        let (old, new) = replace_permanent_invite(&conn, id, auth.id, now)?;
+        out = json!({ "invite": invite_json(&conn, &new)?, "newInvite": Value::Null });
+        if let Some(old) = old {
+            out["revoked"] = invite_json(&conn, &old)?;
+        }
+        write_audit_log(&conn, Some(auth.id), "invite.permanent.replace", &format!("{id}:{}", new.link));
+        return Ok(Json(out));
+    }
+    let title = validate_invite_title(req.title.as_deref())?;
+    let expire_date = req.expire_date.unwrap_or(0);
+    let usage_limit = req.usage_limit.unwrap_or(0);
+    let request_needed = req.request_needed.unwrap_or(false);
+    if expire_date < 0 {
+        return Err(ApiError::bad_request("expireDate must not be negative"));
+    }
+    if expire_date > 0 && expire_date <= now {
+        return Err(ApiError::bad_request("expireDate must be in the future"));
+    }
+    if usage_limit < 0 {
+        return Err(ApiError::bad_request("usageLimit must not be negative"));
+    }
+    let new = insert_invite(
+        &conn,
+        id,
+        auth.id,
+        false,
+        expire_date,
+        usage_limit,
+        request_needed,
+        &title,
+        now,
+    )?;
+    out = json!({ "invite": invite_json(&conn, &new)?, "revoked": Value::Null, "newInvite": Value::Null });
+    write_audit_log(&conn, Some(auth.id), "invite.create", &format!("{id}:{}", new.link));
+    Ok(Json(out))
+}
+
+pub async fn edit_chat_invite(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Json(req): Json<EditInviteReq>,
+) -> ApiResult<Json<Value>> {
+    let conn = state.db.lock().unwrap();
+    let auth = auth_from_headers(&headers, &conn, &state.secret)?;
+    require_invite_manager(&conn, id, auth.id)?;
+    let inv = find_invite(&conn, id, &req.link)?.ok_or_else(|| ApiError::not_found("invite link not found"))?;
+    let now = now_ms();
+    if req.revoked == Some(true) {
+        if inv.revoked {
+            return Ok(Json(json!({ "invite": invite_json(&conn, &inv)?, "newInvite": Value::Null })));
+        }
+        if inv.permanent {
+            let (old, new) = replace_permanent_invite(&conn, id, inv.admin_id, now)?;
+            write_audit_log(&conn, Some(auth.id), "invite.permanent.revoke", &format!("{id}:{}", inv.link));
+            return Ok(Json(json!({
+                "invite": invite_json(&conn, old.as_ref().unwrap_or(&inv))?,
+                "newInvite": invite_json(&conn, &new)?
+            })));
+        }
+        conn.execute(
+            "UPDATE chat_invites SET revoked = 1 WHERE chat_id = ?1 AND link = ?2",
+            params![id, inv.link],
+        )?;
+        let updated = find_invite(&conn, id, &inv.link)?.ok_or_else(|| ApiError::internal("invite disappeared"))?;
+        write_audit_log(&conn, Some(auth.id), "invite.revoke", &format!("{id}:{}", inv.link));
+        return Ok(Json(json!({ "invite": invite_json(&conn, &updated)?, "newInvite": Value::Null })));
+    }
+    if inv.revoked {
+        return Err(ApiError::bad_request("revoked invite links cannot be edited"));
+    }
+    if inv.permanent {
+        if req.expire_date.is_some() || req.usage_limit.is_some() || req.request_needed.is_some() || req.title.is_some() {
+            return Err(ApiError::bad_request("the primary invite link cannot be edited; replace it instead"));
+        }
+        return Ok(Json(json!({ "invite": invite_json(&conn, &inv)?, "newInvite": Value::Null })));
+    }
+    let mut expire_date = inv.expire_date;
+    let mut usage_limit = inv.usage_limit;
+    let mut request_needed = inv.request_needed;
+    let mut title = inv.title.clone();
+    if let Some(value) = req.expire_date {
+        if value < 0 || (value > 0 && value <= now) {
+            return Err(ApiError::bad_request("expireDate must be in the future or zero"));
+        }
+        expire_date = value;
+    }
+    if let Some(value) = req.usage_limit {
+        if value < 0 {
+            return Err(ApiError::bad_request("usageLimit must not be negative"));
+        }
+        usage_limit = value;
+    }
+    if let Some(value) = req.request_needed {
+        request_needed = value;
+    }
+    if req.title.is_some() {
+        title = validate_invite_title(req.title.as_deref())?;
+    }
+    if request_needed {
+        usage_limit = 0;
+    }
+    let (usage, _) = invite_usage(&conn, &inv)?;
+    if usage_limit > 0 && usage >= usage_limit {
+        return Err(ApiError::bad_request("usageLimit must be greater than the number of users who already joined"));
+    }
+    conn.execute(
+        "UPDATE chat_invites SET expire_date = ?1, usage_limit = ?2, request_needed = ?3, title = ?4 WHERE chat_id = ?5 AND link = ?6",
+        params![expire_date, usage_limit, if request_needed { 1 } else { 0 }, title, id, inv.link],
+    )?;
+    let updated = find_invite(&conn, id, &inv.link)?.ok_or_else(|| ApiError::internal("invite disappeared"))?;
+    write_audit_log(&conn, Some(auth.id), "invite.edit", &format!("{id}:{}", inv.link));
+    Ok(Json(json!({ "invite": invite_json(&conn, &updated)?, "newInvite": Value::Null })))
+}
+
+pub async fn delete_chat_invite(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Query(query): Query<InviteLinkQuery>,
+) -> ApiResult<Json<Value>> {
+    let conn = state.db.lock().unwrap();
+    let auth = auth_from_headers(&headers, &conn, &state.secret)?;
+    require_invite_manager(&conn, id, auth.id)?;
+    let inv = find_invite(&conn, id, &query.link)?.ok_or_else(|| ApiError::not_found("invite link not found"))?;
+    if !inv.revoked {
+        return Err(ApiError::bad_request("revoke the invite link before deleting it"));
+    }
+    conn.execute("DELETE FROM chat_invite_importers WHERE chat_id = ?1 AND link = ?2", params![id, inv.link])?;
+    conn.execute("DELETE FROM chat_invites WHERE chat_id = ?1 AND link = ?2", params![id, inv.link])?;
+    write_audit_log(&conn, Some(auth.id), "invite.delete", &format!("{id}:{}", inv.link));
+    Ok(Json(json!({ "ok": true })))
+}
+
+pub async fn delete_revoked_chat_invites(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Json(req): Json<DeleteRevokedInvitesReq>,
+) -> ApiResult<Json<Value>> {
+    let conn = state.db.lock().unwrap();
+    let auth = auth_from_headers(&headers, &conn, &state.secret)?;
+    require_invite_manager(&conn, id, auth.id)?;
+    let admin_id = if req.admin_id > 0 { req.admin_id } else { auth.id };
+    if admin_id != auth.id {
+        let role = member_role(&conn, id, auth.id)?.unwrap_or_default();
+        if role != "owner" {
+            return Err(ApiError::forbidden("only the owner can clear another administrator's revoked links"));
+        }
+    }
+    let links: Vec<String> = {
+        let mut stmt = conn.prepare("SELECT link FROM chat_invites WHERE chat_id = ?1 AND admin_id = ?2 AND revoked = 1")?;
+        let rows = stmt.query_map(params![id, admin_id], |r| r.get(0))?;
+        rows.filter_map(|x| x.ok()).collect()
+    };
+    for link in &links {
+        conn.execute("DELETE FROM chat_invite_importers WHERE chat_id = ?1 AND link = ?2", params![id, link])?;
+        conn.execute("DELETE FROM chat_invites WHERE chat_id = ?1 AND link = ?2", params![id, link])?;
+    }
+    write_audit_log(&conn, Some(auth.id), "invite.deleteRevoked", &format!("{id}:{admin_id}:{}", links.len()));
+    Ok(Json(json!({ "ok": true, "deleted": links.len() })))
+}
+
+fn active_invite(conn: &Connection, reference: &str) -> ApiResult<InviteRow> {
+    let inv = find_invite_anywhere(conn, reference)?.ok_or_else(invite_error_expired)?;
+    if inv.revoked || invite_is_expired(conn, &inv)? {
+        return Err(invite_error_expired());
+    }
+    Ok(inv)
+}
+
+pub async fn check_chat_invite(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(hash): Path<String>,
+) -> ApiResult<Json<Value>> {
+    let conn = state.db.lock().unwrap();
+    let auth = auth_from_headers(&headers, &conn, &state.secret)?;
+    let inv = active_invite(&conn, &hash)?;
+    let meta: Option<(String, String, String, Option<String>)> = conn
+        .query_row(
+            "SELECT kind, title, about, username FROM chats WHERE id = ?1",
+            params![inv.chat_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?;
+    let Some((kind, title, about, username)) = meta else { return Err(invite_error_expired()); };
+    let already = member_role(&conn, inv.chat_id, auth.id)?.is_some();
+    let member_count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM chat_members WHERE chat_id = ?1",
+        params![inv.chat_id],
+        |r| r.get(0),
+    )?;
+    let mut members = Vec::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT u.* FROM chat_members cm JOIN users u ON u.id = cm.user_id WHERE cm.chat_id = ?1 ORDER BY cm.joined_at LIMIT 50",
+        )?;
+        let rows = stmt.query_map(params![inv.chat_id], |r| user_json(r))?;
+        members = rows.filter_map(|x| x.ok()).collect();
+    }
+    let chat = if already {
+        chat_json(&conn, inv.chat_id, auth.id)?.unwrap_or(Value::Null)
+    } else {
+        Value::Null
+    };
+    Ok(Json(json!({
+        "invite": invite_json(&conn, &inv)?,
+        "chat": chat,
+        "title": title,
+        "about": about,
+        "kind": kind,
+        "username": username,
+        "memberCount": member_count,
+        "members": members,
+        "alreadyMember": already
+    })))
+}
+
+pub async fn import_chat_invite(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(hash): Path<String>,
+) -> ApiResult<Json<Value>> {
+    let conn = state.db.lock().unwrap();
+    let auth = auth_from_headers(&headers, &conn, &state.secret)?;
+    let inv = active_invite(&conn, &hash)?;
+    let chat_id = inv.chat_id;
+    let settings = chat_settings(&conn, chat_id)?;
+    if is_view_banned(&conn, chat_id, auth.id)? {
+        return Err(ApiError::forbidden("you are banned from this chat"));
+    }
+    if member_role(&conn, chat_id, auth.id)?.is_some() {
+        let _ = conn.execute(
+            "DELETE FROM chat_join_requests WHERE chat_id = ?1 AND user_id = ?2 AND link = ?3",
+            params![chat_id, auth.id, inv.link],
+        );
+        let chat = chat_json(&conn, chat_id, auth.id)?;
+        return Ok(Json(json!({ "ok": true, "pending": false, "alreadyMember": true, "chatId": chat_id, "chat": chat })));
+    }
+    let now = now_ms();
+    let needs_approval = inv.request_needed || settings["joinByRequest"].as_bool().unwrap_or(false);
+    if needs_approval {
+        conn.execute(
+            "INSERT INTO chat_join_requests (chat_id, user_id, created_at, link) VALUES (?1, ?2, ?3, ?4) \
+             ON CONFLICT(chat_id, user_id) DO UPDATE SET created_at = excluded.created_at, link = excluded.link",
+            params![chat_id, auth.id, now, inv.link],
+        )?;
+        let admins: Vec<i64> = member_ids(&conn, chat_id)?
+            .into_iter()
+            .filter(|uid| {
+                has_admin_right(&conn, chat_id, *uid, "inviteUsers").unwrap_or(false)
+                    || has_admin_right(&conn, chat_id, *uid, "banUsers").unwrap_or(false)
+            })
+            .collect();
+        state.emit(
+            admins,
+            json!({ "type": "joinRequest.update", "data": { "chatId": chat_id, "userId": auth.id } }),
+        );
+        write_audit_log(&conn, Some(auth.id), "invite.request", &format!("{chat_id}:{}", inv.link));
+        return Ok(Json(json!({ "ok": true, "pending": true, "chatId": chat_id, "chat": null })));
+    }
+    let joined = conn.execute(
+        "INSERT OR IGNORE INTO chat_members (chat_id, user_id, role, joined_at) VALUES (?1, ?2, 'member', ?3)",
+        params![chat_id, auth.id, now],
+    )?;
+    if joined > 0 {
+        write_chat_admin_event(&conn, chat_id, auth.id, "participantJoin", json!({ "userId": auth.id, "link": inv.link }));
+    }
+    conn.execute(
+        "INSERT INTO chat_invite_importers (chat_id, link, user_id, date, approved_by) VALUES (?1, ?2, ?3, ?4, 0) \
+         ON CONFLICT(chat_id, link, user_id) DO UPDATE SET date = excluded.date, approved_by = 0",
+        params![chat_id, inv.link, auth.id, now],
+    )?;
+    let all = member_ids(&conn, chat_id)?;
+    let chat = chat_json(&conn, chat_id, auth.id)?;
+    if let Some(ref c) = chat {
+        state.emit(vec![auth.id], json!({ "type": "chat.new", "data": { "chat": c } }));
+        state.emit(all, json!({ "type": "member.update", "data": { "chatId": chat_id } }));
+    }
+    write_audit_log(&conn, Some(auth.id), "invite.join", &format!("{chat_id}:{}", inv.link));
+    Ok(Json(json!({ "ok": true, "pending": false, "chatId": chat_id, "chat": chat })))
+}
+
+// ---- Dialog filters (folders): persisted per account, not just local UI state. ----
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct DialogFilterInput {
+    pub title: Option<String>,
+    pub emoticon: Option<String>,
+    pub color: Option<i64>,
+    #[serde(default)]
+    pub title_noanimate: bool,
+    #[serde(default)]
+    pub contacts: bool,
+    #[serde(default)]
+    pub non_contacts: bool,
+    #[serde(default)]
+    pub groups: bool,
+    #[serde(default)]
+    pub broadcasts: bool,
+    #[serde(default)]
+    pub bots: bool,
+    #[serde(default)]
+    pub exclude_muted: bool,
+    #[serde(default)]
+    pub exclude_read: bool,
+    #[serde(default)]
+    pub exclude_archived: bool,
+    #[serde(default)]
+    pub include_peers: Vec<i64>,
+    #[serde(default)]
+    pub exclude_peers: Vec<i64>,
+    #[serde(default)]
+    pub pinned_peers: Vec<i64>,
+}
+
+#[derive(Deserialize)]
+pub struct DialogFilterOrderInput {
+    #[serde(default)]
+    pub order: Vec<i64>,
+}
+
+fn dialog_filter_json(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
+    let parse_peers = |s: String| -> Vec<i64> { serde_json::from_str(&s).unwrap_or_default() };
+    Ok(json!({
+        "id": row.get::<_, i64>(0)?,
+        "title": row.get::<_, String>(1)?,
+        "emoticon": row.get::<_, Option<String>>(2)?,
+        "color": row.get::<_, Option<i64>>(3)?,
+        "titleNoanimate": row.get::<_, i64>(4)? != 0,
+        "contacts": row.get::<_, i64>(5)? != 0,
+        "nonContacts": row.get::<_, i64>(6)? != 0,
+        "groups": row.get::<_, i64>(7)? != 0,
+        "broadcasts": row.get::<_, i64>(8)? != 0,
+        "bots": row.get::<_, i64>(9)? != 0,
+        "excludeMuted": row.get::<_, i64>(10)? != 0,
+        "excludeRead": row.get::<_, i64>(11)? != 0,
+        "excludeArchived": row.get::<_, i64>(12)? != 0,
+        "includePeers": parse_peers(row.get::<_, String>(13)?),
+        "excludePeers": parse_peers(row.get::<_, String>(14)?),
+        "pinnedPeers": parse_peers(row.get::<_, String>(15)?),
+    }))
+}
+
+pub async fn list_dialog_filters(State(state): State<AppState>, headers: HeaderMap) -> ApiResult<Json<Value>> {
+    let auth = auth_user(&state.db.lock().unwrap(), &headers, &state.secret)?;
+    let conn = state.db.lock().unwrap();
+    let mut stmt = conn.prepare(
+        "SELECT filter_id, title, emoticon, color, title_noanimate, contacts, non_contacts, groups, broadcasts, bots, \
+         exclude_muted, exclude_read, exclude_archived, include_peers, exclude_peers, pinned_peers \
+         FROM dialog_filters WHERE user_id = ?1 ORDER BY position ASC, filter_id ASC",
+    )?;
+    let rows = stmt.query_map([auth.id], dialog_filter_json)?;
+    let mut filters = Vec::new();
+    for row in rows {
+        filters.push(row?);
+    }
+    Ok(Json(json!({ "filters": filters })))
+}
+
+fn valid_filter_peers(list: Vec<i64>) -> Vec<i64> {
+    let mut seen = HashSet::new();
+    list.into_iter().filter(|id| *id != 0 && seen.insert(*id)).take(500).collect()
+}
+
+pub async fn save_dialog_filter(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(filter_id): Path<i64>,
+    Json(req): Json<DialogFilterInput>,
+) -> ApiResult<Json<Value>> {
+    let auth = auth_user(&state.db.lock().unwrap(), &headers, &state.secret)?;
+    if !(1..=255).contains(&filter_id) {
+        return Err(ApiError::bad_request("invalid dialog filter id"));
+    }
+    let title = req.title.unwrap_or_default().trim().chars().take(80).collect::<String>();
+    if title.is_empty() {
+        return Err(ApiError::bad_request("dialog filter title is required"));
+    }
+    let emoticon = req.emoticon.filter(|s| !s.trim().is_empty()).map(|s| s.chars().take(16).collect::<String>());
+    let color = req.color.filter(|c| (0..=0x7fff_ffff).contains(c));
+    let include = valid_filter_peers(req.include_peers);
+    let exclude = valid_filter_peers(req.exclude_peers);
+    let pinned = valid_filter_peers(req.pinned_peers);
+    let mut conn = state.db.lock().unwrap();
+    let tx = conn.transaction()?;
+    let exists: bool = tx
+        .query_row("SELECT 1 FROM dialog_filters WHERE user_id = ?1 AND filter_id = ?2", params![auth.id, filter_id], |_| Ok(true))
+        .optional()?
+        .unwrap_or(false);
+    if !exists {
+        let count: i64 = tx.query_row("SELECT COUNT(*) FROM dialog_filters WHERE user_id = ?1", [auth.id], |r| r.get(0))?;
+        if count >= 20 {
+            return Err(ApiError::bad_request("too many dialog filters (maximum 20)"));
+        }
+    }
+    let position: i64 = tx
+        .query_row(
+            "SELECT COALESCE((SELECT position FROM dialog_filters WHERE user_id = ?1 AND filter_id = ?2), \
+             COALESCE((SELECT MAX(position) + 1 FROM dialog_filters WHERE user_id = ?1), 0))",
+            params![auth.id, filter_id],
+            |r| r.get(0),
+        )?;
+    tx.execute(
+        "INSERT INTO dialog_filters (user_id, filter_id, position, title, emoticon, color, title_noanimate, contacts, non_contacts, groups, broadcasts, bots, exclude_muted, exclude_read, exclude_archived, include_peers, exclude_peers, pinned_peers, updated_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19) \
+         ON CONFLICT(user_id, filter_id) DO UPDATE SET title = excluded.title, emoticon = excluded.emoticon, color = excluded.color, \
+         title_noanimate = excluded.title_noanimate, contacts = excluded.contacts, non_contacts = excluded.non_contacts, groups = excluded.groups, \
+         broadcasts = excluded.broadcasts, bots = excluded.bots, exclude_muted = excluded.exclude_muted, exclude_read = excluded.exclude_read, \
+         exclude_archived = excluded.exclude_archived, include_peers = excluded.include_peers, exclude_peers = excluded.exclude_peers, \
+         pinned_peers = excluded.pinned_peers, updated_at = excluded.updated_at",
+        params![
+            auth.id, filter_id, position, title, emoticon, color, req.title_noanimate as i64,
+            req.contacts as i64, req.non_contacts as i64, req.groups as i64, req.broadcasts as i64, req.bots as i64,
+            req.exclude_muted as i64, req.exclude_read as i64, req.exclude_archived as i64,
+            serde_json::to_string(&include).unwrap(), serde_json::to_string(&exclude).unwrap(), serde_json::to_string(&pinned).unwrap(), now_ms()
+        ],
+    )?;
+    tx.commit()?;
+    Ok(Json(json!({ "ok": true, "id": filter_id })))
+}
+
+pub async fn delete_dialog_filter(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(filter_id): Path<i64>,
+) -> ApiResult<Json<Value>> {
+    let auth = auth_user(&state.db.lock().unwrap(), &headers, &state.secret)?;
+    let conn = state.db.lock().unwrap();
+    conn.execute("DELETE FROM dialog_filters WHERE user_id = ?1 AND filter_id = ?2", params![auth.id, filter_id])?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+pub async fn reorder_dialog_filters(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<DialogFilterOrderInput>,
+) -> ApiResult<Json<Value>> {
+    let auth = auth_user(&state.db.lock().unwrap(), &headers, &state.secret)?;
+    let mut conn = state.db.lock().unwrap();
+    let tx = conn.transaction()?;
+    tx.execute("UPDATE dialog_filters SET position = position + 1000 WHERE user_id = ?1", [auth.id])?;
+    let mut pos = 0i64;
+    for id in req.order {
+        if id <= 0 {
+            continue;
+        }
+        let changed = tx.execute(
+            "UPDATE dialog_filters SET position = ?1 WHERE user_id = ?2 AND filter_id = ?3",
+            params![pos, auth.id, id],
+        )?;
+        if changed > 0 {
+            pos += 1;
+        }
+    }
+    tx.commit()?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+fn privacy_allows(conn: &Connection, owner_id: i64, viewer_id: i64, key: &str) -> bool {
+    if owner_id == viewer_id {
+        return true;
+    }
+    let raw: Option<String> = match conn.query_row(
+        "SELECT rules_json FROM privacy_rules WHERE user_id = ?1 AND key = ?2",
+        params![owner_id, key],
+        |r| r.get(0),
+    ).optional() {
+        Ok(v) => v,
+        Err(_) => return true,
+    };
+    let Some(raw) = raw else { return true; };
+    let rules: Vec<Value> = serde_json::from_str(&raw).unwrap_or_default();
+    if rules.is_empty() {
+        return true;
+    }
+    let mut allowed = true;
+    for rule in rules {
+        let kind = rule.get("type").and_then(Value::as_str).unwrap_or("");
+        let listed = rule.get("users").and_then(Value::as_array)
+            .map(|list| list.iter().any(|v| v.as_i64() == Some(viewer_id)))
+            .unwrap_or(false);
+        allowed = match kind {
+            "allow_all" => true,
+            "disallow_all" => false,
+            "allow_contacts" | "allow_close_friends" | "allow_premium" | "allow_bots" => false,
+            "disallow_contacts" | "disallow_bots" => true,
+            "allow_users" | "allow_chat_participants" => listed,
+            "disallow_users" | "disallow_chat_participants" => !listed,
+            _ => allowed,
+        };
+    }
+    allowed
+}
+
+// ---- Account privacy settings: stored per account and exposed as normalized rule lists. ----
+
+#[derive(Deserialize)]
+pub struct PrivacyRuleInput {
+    #[serde(rename = "type")]
+    pub kind: String,
+    #[serde(default)]
+    pub users: Vec<i64>,
+}
+
+#[derive(Deserialize)]
+pub struct PrivacyPutInput {
+    #[serde(default)]
+    pub rules: Vec<PrivacyRuleInput>,
+}
+
+fn sanitize_privacy_rules(input: Vec<PrivacyRuleInput>) -> ApiResult<Vec<Value>> {
+    if input.is_empty() || input.len() > 32 {
+        return Err(ApiError::bad_request("privacy rules must contain 1-32 entries"));
+    }
+    let allowed = [
+        "allow_all", "disallow_all", "allow_contacts", "disallow_contacts", "allow_users", "disallow_users",
+        "allow_chat_participants", "disallow_chat_participants", "allow_close_friends", "allow_premium",
+        "allow_bots", "disallow_bots",
+    ];
+    let mut out = Vec::new();
+    for rule in input {
+        if !allowed.contains(&rule.kind.as_str()) {
+            return Err(ApiError::bad_request("unsupported privacy rule type"));
+        }
+        if matches!(rule.kind.as_str(), "allow_users" | "disallow_users" | "allow_chat_participants" | "disallow_chat_participants") {
+            let ids: Vec<i64> = rule.users.into_iter().filter(|id| *id != 0).take(500).collect();
+            if ids.is_empty() {
+                continue;
+            }
+            out.push(json!({ "type": rule.kind, "users": ids }));
+        } else {
+            out.push(json!({ "type": rule.kind }));
+        }
+    }
+    if out.is_empty() {
+        return Err(ApiError::bad_request("privacy rules cannot be empty"));
+    }
+    Ok(out)
+}
+
+fn valid_privacy_key(key: &str) -> bool {
+    !key.is_empty() && key.len() <= 64 && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
+pub async fn get_privacy_rules(State(state): State<AppState>, headers: HeaderMap) -> ApiResult<Json<Value>> {
+    let conn = state.db.lock().unwrap();
+    let auth = auth_user(&conn, &headers, &state.secret)?;
+    let mut stmt = conn.prepare("SELECT key, rules_json FROM privacy_rules WHERE user_id = ?1 ORDER BY key")?;
+    let rows = stmt.query_map([auth.id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+    let mut rules = serde_json::Map::new();
+    for row in rows {
+        let (key, raw) = row?;
+        let parsed: Value = serde_json::from_str(&raw).unwrap_or_else(|_| json!([]));
+        rules.insert(key, parsed);
+    }
+    Ok(Json(json!({ "rules": rules })))
+}
+
+pub async fn put_privacy_rules(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(key): Path<String>,
+    Json(req): Json<PrivacyPutInput>,
+) -> ApiResult<Json<Value>> {
+    let auth = {
+        let conn = state.db.lock().unwrap();
+        auth_user(&conn, &headers, &state.secret)?
+    };
+    if !valid_privacy_key(&key) {
+        return Err(ApiError::bad_request("invalid privacy key"));
+    }
+    let rules = sanitize_privacy_rules(req.rules)?;
+    let raw = serde_json::to_string(&rules).unwrap();
+    let conn = state.db.lock().unwrap();
+    conn.execute(
+        "INSERT INTO privacy_rules (user_id, key, rules_json, updated_at) VALUES (?1, ?2, ?3, ?4) \
+         ON CONFLICT(user_id, key) DO UPDATE SET rules_json = excluded.rules_json, updated_at = excluded.updated_at",
+        params![auth.id, key, raw, now_ms()],
+    )?;
+    Ok(Json(json!({ "ok": true, "key": key, "rules": rules })))
+}
+
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReportInput {
+    pub peer_id: i64,
+    #[serde(default)]
+    pub message_ids: Vec<i64>,
+    #[serde(default)]
+    pub option_hex: String,
+    #[serde(default)]
+    pub comment: String,
+}
+
+/// Persist a user-submitted abuse report. The report is kept for moderators
+/// instead of being acknowledged and discarded by the client routing layer.
+pub async fn send_report(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<ReportInput>,
+) -> ApiResult<Json<Value>> {
+    let auth = {
+        let conn = state.db.lock().unwrap();
+        auth_user(&conn, &headers, &state.secret)?
+    };
+    if req.peer_id == 0 {
+        return Err(ApiError::bad_request("report target is required"));
+    }
+    if req.message_ids.len() > 100 {
+        return Err(ApiError::bad_request("too many reported messages"));
+    }
+    let mut ids: Vec<i64> = req.message_ids.into_iter().filter(|id| *id > 0).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    if req.option_hex.len() > 256 || !req.option_hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(ApiError::bad_request("invalid report option"));
+    }
+    let comment = req.comment.trim().to_string();
+    if comment.chars().count() > 1000 {
+        return Err(ApiError::bad_request("report comment is too long"));
+    }
+    let conn = state.db.lock().unwrap();
+    conn.execute(
+        "INSERT INTO reports (reporter_id, peer_id, message_ids, option_hex, comment, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![auth.id, req.peer_id, serde_json::to_string(&ids).unwrap(), req.option_hex, comment, now_ms()],
+    )?;
+    let id = conn.last_insert_rowid();
+    Ok(Json(json!({ "ok": true, "id": id })))
+}
+
+#[derive(Deserialize)]
+pub struct GifSearchQuery {
+    #[serde(default)]
+    pub q: String,
+    pub offset: Option<i64>,
+    pub limit: Option<i64>,
+}
+
+/// Searches the GIFs this account can already see: its own uploads, saved GIFs,
+/// and GIF media present in messages of chats it belongs to. Deleted, scheduled
+/// and per-user hidden messages are excluded. Matching is against the media
+/// filename/MIME (captions are end-to-end encrypted and never inspected here).
+pub async fn search_gifs(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<GifSearchQuery>,
+) -> ApiResult<Json<Value>> {
+    let conn = state.db.lock().unwrap();
+    let auth = auth_from_headers(&headers, &conn, &state.secret)?;
+    let limit = q.limit.unwrap_or(50).clamp(1, 100);
+    let offset = q.offset.unwrap_or(0).clamp(0, 100_000);
+    let needle = q.q.trim().to_lowercase();
+    let now = now_ms();
+    let mut stmt = conn.prepare(
+        "SELECT DISTINCT m.id FROM media m WHERE \
+         (m.owner_id = ?1 OR EXISTS (SELECT 1 FROM saved_media s WHERE s.user_id = ?1 AND s.kind = 'gif' AND s.media_id = m.id) OR EXISTS (\
+           SELECT 1 FROM messages msg JOIN chat_members cm ON cm.chat_id = msg.chat_id \
+           WHERE cm.user_id = ?1 AND (msg.media_id = m.id OR msg.video_media_id = m.id) \
+           AND msg.deleted_at IS NULL AND (msg.scheduled_at = 0 OR msg.scheduled_at <= ?4) \
+           AND NOT EXISTS (SELECT 1 FROM message_hidden mh WHERE mh.message_id = msg.id AND mh.user_id = ?1))) \
+         AND lower(COALESCE(m.mime, '')) IN ('image/gif', 'video/mp4', 'video/webm') \
+         AND (?2 = '' OR instr(lower(COALESCE(m.filename, '')), ?2) > 0 OR lower(COALESCE(m.mime, '')) LIKE '%' || ?2 || '%') \
+         ORDER BY m.id DESC LIMIT ?3 OFFSET ?5",
+    )?;
+    let ids: Vec<i64> = stmt
+        .query_map(params![auth.id, needle, limit + 1, now, offset], |r| r.get(0))?
+        .filter_map(Result::ok)
+        .collect();
+    let has_more = ids.len() as i64 > limit;
+    let mut items = Vec::new();
+    for mid in ids.into_iter().take(limit as usize) {
+        let media = crate::repo::media_json(&conn, Some(mid))?;
+        if !media.is_null() {
+            items.push(media);
+        }
+    }
+    Ok(Json(json!({ "media": items, "hasMore": has_more })))
+}
+
+fn saved_media_kind(kind: &str) -> ApiResult<&'static str> {
+    match kind {
+        "gif" => Ok("gif"),
+        "recent" => Ok("recent"),
+        "fav" => Ok("fav"),
+        _ => Err(ApiError::bad_request("invalid saved media kind")),
+    }
+}
+
+pub async fn list_saved_media(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(kind): Path<String>,
+) -> ApiResult<Json<Value>> {
+    let kind = saved_media_kind(&kind)?;
+    let auth = {
+        let conn = state.db.lock().unwrap();
+        auth_user(&conn, &headers, &state.secret)?
+    };
+    let conn = state.db.lock().unwrap();
+    let mut stmt = conn.prepare(
+        "SELECT m.id FROM saved_media s JOIN media m ON m.id = s.media_id \
+         WHERE s.user_id = ?1 AND s.kind = ?2 AND (m.owner_id = ?1 OR EXISTS (\
+           SELECT 1 FROM messages msg JOIN chat_members cm ON cm.chat_id = msg.chat_id \
+           WHERE cm.user_id = ?1 AND (msg.media_id = m.id OR msg.video_media_id = m.id))) \
+         ORDER BY s.created_at DESC, m.id DESC",
+    )?;
+    let ids: Vec<i64> = stmt
+        .query_map(params![auth.id, kind], |r| r.get(0))?
+        .filter_map(Result::ok)
+        .collect();
+    let mut items = Vec::new();
+    for mid in ids {
+        let media = crate::repo::media_json(&conn, Some(mid))?;
+        if !media.is_null() {
+            items.push(media);
+        }
+    }
+    Ok(Json(json!({ "media": items })))
+}
+
+pub async fn save_saved_media(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((kind, media_id)): Path<(String, i64)>,
+) -> ApiResult<Json<Value>> {
+    let kind = saved_media_kind(&kind)?;
+    if media_id <= 0 {
+        return Err(ApiError::bad_request("invalid media id"));
+    }
+    let conn = state.db.lock().unwrap();
+    let auth = auth_user(&conn, &headers, &state.secret)?;
+    let owner: Option<i64> = conn
+        .query_row("SELECT owner_id FROM media WHERE id = ?1", params![media_id], |r| r.get(0))
+        .ok();
+    match owner {
+        None => return Err(ApiError::not_found("media not found")),
+        Some(owner) if owner != auth.id => {
+            let shared: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM messages msg JOIN chat_members cm ON cm.chat_id = msg.chat_id \
+                 WHERE cm.user_id = ?1 AND (msg.media_id = ?2 OR msg.video_media_id = ?2))",
+                params![auth.id, media_id], |r| r.get(0))?;
+            if !shared { return Err(ApiError::forbidden("media is not accessible")); }
+        }
+        Some(_) => {}
+    }
+    conn.execute(
+        "INSERT INTO saved_media (user_id, kind, media_id, created_at) VALUES (?1, ?2, ?3, ?4) \
+         ON CONFLICT(user_id, kind, media_id) DO UPDATE SET created_at = excluded.created_at",
+        params![auth.id, kind, media_id, now_ms()],
+    )?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+pub async fn unsave_saved_media(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((kind, media_id)): Path<(String, i64)>,
+) -> ApiResult<Json<Value>> {
+    let kind = saved_media_kind(&kind)?;
+    let conn = state.db.lock().unwrap();
+    let auth = auth_user(&conn, &headers, &state.secret)?;
+    conn.execute(
+        "DELETE FROM saved_media WHERE user_id = ?1 AND kind = ?2 AND media_id = ?3",
+        params![auth.id, kind, media_id],
+    )?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+pub async fn clear_saved_media(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(kind): Path<String>,
+) -> ApiResult<Json<Value>> {
+    let kind = saved_media_kind(&kind)?;
+    let conn = state.db.lock().unwrap();
+    let auth = auth_user(&conn, &headers, &state.secret)?;
+    conn.execute(
+        "DELETE FROM saved_media WHERE user_id = ?1 AND kind = ?2",
+        params![auth.id, kind],
+    )?;
+    Ok(Json(json!({ "ok": true })))
 }

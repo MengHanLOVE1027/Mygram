@@ -37,7 +37,7 @@ struct Claims {
     did: Option<String>,
 }
 
-const TOKEN_TTL_MS: i64 = 3650 * 24 * 3600 * 1000;
+const TOKEN_TTL_MS: i64 = 90 * 24 * 3600 * 1000;
 
 pub fn issue_token(secret: &str, user_id: i64, auth_version: i64) -> String {
     issue_token_for_device(secret, user_id, auth_version, None)
@@ -56,7 +56,11 @@ fn issue_token_for_device(secret: &str, user_id: i64, auth_version: i64, did: Op
         ver: auth_version,
         did: did.map(str::to_string),
     };
-    let payload = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&claims).unwrap_or_default());
+    sign_claims(secret, &claims)
+}
+
+fn sign_claims(secret: &str, claims: &Claims) -> String {
+    let payload = URL_SAFE_NO_PAD.encode(serde_json::to_vec(claims).unwrap_or_default());
     let mut mac = HmacSha256::new_from_slice(secret.as_bytes()).expect("hmac key");
     mac.update(payload.as_bytes());
     let sig = URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes());
@@ -71,8 +75,9 @@ pub fn verify_token(secret: &str, token: &str) -> Option<(i64, i64, Option<Strin
     mac.verify_slice(&sig_bytes).ok()?;
     let raw = URL_SAFE_NO_PAD.decode(payload).ok()?;
     let claims: Claims = serde_json::from_slice(&raw).ok()?;
-    // Self-hosted Mygram: tokens are long-lived; keep tokens issued before the TTL extension valid too.
-    let _ = claims.exp;
+    if now_ms() >= claims.exp {
+        return None;
+    }
     Some((claims.sub, claims.ver, claims.did))
 }
 
@@ -150,5 +155,22 @@ pub fn require_super_admin(user: &AuthUser) -> ApiResult<()> {
         Ok(())
     } else {
         Err(ApiError::forbidden("super admin only"))
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn signed_tokens_are_bound_to_secret_and_expiry() {
+        let token = issue_token("unit-secret", 7, 3);
+        assert_eq!(verify_token("unit-secret", &token), Some((7, 3, None)));
+        assert!(verify_token("another-secret", &token).is_none());
+
+        let now = now_ms();
+        let expired = sign_claims("unit-secret", &Claims { sub: 7, iat: now - 2_000, exp: now - 1_000, ver: 3, did: None });
+        assert!(verify_token("unit-secret", &expired).is_none());
     }
 }

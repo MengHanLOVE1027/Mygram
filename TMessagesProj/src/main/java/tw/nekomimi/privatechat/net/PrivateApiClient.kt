@@ -38,6 +38,39 @@ data class PrivateUser(
     @JvmField var publicKey: String = ""
 }
 
+data class PrivateSavedMedia(val media: List<PrivateMedia> = emptyList())
+data class PrivateGifSearch(val media: List<PrivateMedia> = emptyList(), val hasMore: Boolean = false)
+
+class PrivatePrivacyRule {
+    @JvmField var type: String = "allow_all"
+    @JvmField var users: List<Long>? = emptyList()
+    fun getType(): String = type
+    fun setType(value: String?) { type = value ?: "allow_all" }
+    fun getUsers(): List<Long>? = users
+    fun setUsers(value: List<Long>?) { users = value }
+}
+
+data class PrivatePrivacyRules(val rules: Map<String, List<PrivatePrivacyRule>> = emptyMap())
+data class PrivatePrivacySet(val rules: List<PrivatePrivacyRule> = emptyList())
+
+data class PrivateStickerItem(
+    val media: PrivateMedia = PrivateMedia(),
+    val emoticon: String = "🙂"
+)
+
+data class PrivateStickerSet(
+    val id: Long = 0,
+    val title: String = "",
+    val short_name: String = "",
+    val count: Int = 0,
+    val hash: Long = 0,
+    val installed: Boolean = false,
+    val items: List<PrivateStickerItem> = emptyList()
+)
+
+data class PrivateStickerSetEnvelope(val set: PrivateStickerSet = PrivateStickerSet())
+data class PrivateStickerSets(val sets: List<PrivateStickerSet> = emptyList())
+
 data class PrivateMedia(
     val id: Long = 0,
     val filename: String = "",
@@ -100,7 +133,59 @@ data class PrivateMessage(
     val pinnedAt: Long? = null,
     val noForwards: Boolean = false,
     val postAuthor: String? = null,
-    val reactions: List<PrivateReaction>? = emptyList()
+    val forwardFromChatId: Long? = null,
+    val forwardFromMessageId: Long? = null,
+    val forwardFromName: String = "",
+    val forwardDate: Long = 0,
+    val forwardAuthor: String = "",
+    val reactions: List<PrivateReaction>? = emptyList(),
+    val silent: Boolean = false,
+    val scheduledAt: Long = 0,
+    val topicId: Long = 0,
+    val topicAction: String = ""
+)
+
+data class PrivateScheduledMessages(
+    val messages: List<PrivateMessage>? = emptyList()
+)
+
+data class PrivateForumTopic(
+    val id: Long = 0,
+    val title: String = "",
+    val iconColor: Long = 0,
+    val iconEmojiId: Long = 0,
+    val creatorId: Long = 0,
+    val createdAt: Long = 0,
+    val closed: Boolean = false,
+    val pinned: Boolean = false,
+    val hidden: Boolean = false,
+    val pinnedOrder: Int = 0,
+    val topMessageId: Long = 0,
+    val isShort: Boolean = false
+)
+
+data class PrivateForumTopicsResult(
+    val count: Int = 0,
+    val topics: List<PrivateForumTopic>? = emptyList(),
+    val messages: List<PrivateMessage>? = emptyList()
+)
+
+data class PrivateForumTopicResult(
+    val topic: PrivateForumTopic? = null,
+    val message: PrivateMessage? = null,
+    val hidden: Boolean = false,
+    val topicId: Long? = null
+)
+
+data class PrivateForumDeleteResult(
+    val offset: Int = 0,
+    val count: Int = 0
+)
+
+data class PrivateRepliesResult(
+    val messages: List<PrivateMessage>? = emptyList(),
+    val hasMore: Boolean = false,
+    val total: Long = 0
 )
 
 data class PrivateChat(
@@ -166,13 +251,63 @@ data class PrivateChatDetail(
     val members: List<PrivateChatMember> = emptyList(),
     val bans: List<PrivateChatBan> = emptyList(),
     val joinRequests: List<PrivateJoinRequest> = emptyList(),
+    val invites: List<PrivateInvite> = emptyList(),
+    val inviteImporters: List<PrivateInviteImporter> = emptyList(),
     /** Active per-device public keys for every member of this chat. */
     val keyring: List<String> = emptyList()
 )
 
 data class PrivateJoinRequest(
     val user: PrivateUser = PrivateUser(),
-    val createdAt: Long = 0
+    val createdAt: Long = 0,
+    val link: String = ""
+)
+
+data class PrivateInvite(
+    val link: String = "",
+    val adminId: Long = 0,
+    val date: Long = 0,
+    val startDate: Long = 0,
+    val expireDate: Long = 0,
+    val usageLimit: Long = 0,
+    val usage: Long = 0,
+    val requested: Long = 0,
+    val revoked: Boolean = false,
+    val permanent: Boolean = false,
+    val requestNeeded: Boolean = false,
+    val title: String = "",
+    val expired: Boolean = false
+)
+
+data class PrivateInviteImporter(
+    val user: PrivateUser = PrivateUser(),
+    val link: String = "",
+    val date: Long = 0,
+    val approvedBy: Long = 0
+)
+
+data class PrivateInviteExport(
+    val invite: PrivateInvite = PrivateInvite(),
+    val revoked: PrivateInvite? = null,
+    val newInvite: PrivateInvite? = null
+)
+
+data class PrivateInvitePreview(
+    val invite: PrivateInvite = PrivateInvite(),
+    val chat: PrivateChat? = null,
+    val title: String = "",
+    val about: String = "",
+    val kind: String = "channel",
+    val username: String? = null,
+    val memberCount: Int = 0,
+    val members: List<PrivateUser> = emptyList(),
+    val alreadyMember: Boolean = false
+)
+
+data class PrivateInviteImport(
+    val pending: Boolean = false,
+    val chat: PrivateChat? = null,
+    val alreadyMember: Boolean = false
 )
 
 data class PrivateJoinResult(
@@ -211,6 +346,38 @@ data class PrivateHistory(
 )
 
 data class PrivateAuthResult(val user: PrivateUser, val token: String)
+
+data class PrivateBlock(val userId: Long = 0, val date: Long = 0)
+
+data class PrivateBlocked(
+    val users: List<PrivateUser> = emptyList(),
+    val blocked: List<PrivateBlock> = emptyList()
+)
+
+data class PrivateReadParticipant(val userId: Long = 0, val date: Long = 0)
+
+data class PrivateReadState(val readers: List<PrivateReadParticipant> = emptyList())
+
+data class PrivateMessageViews(val messageId: Long = 0, val views: Long = 0, val forwards: Long = 0)
+
+data class PrivateDialogFilter(
+    var id: Int = 0,
+    var title: String = "",
+    var emoticon: String? = null,
+    var color: Int? = null,
+    var titleNoanimate: Boolean = false,
+    var contacts: Boolean = false,
+    var nonContacts: Boolean = false,
+    var groups: Boolean = false,
+    var broadcasts: Boolean = false,
+    var bots: Boolean = false,
+    var excludeMuted: Boolean = false,
+    var excludeRead: Boolean = false,
+    var excludeArchived: Boolean = false,
+    var includePeers: List<Long> = emptyList(),
+    var excludePeers: List<Long> = emptyList(),
+    var pinnedPeers: List<Long> = emptyList()
+)
 
 data class PrivateDevice(
     val deviceId: String = "",
@@ -287,6 +454,18 @@ data class PrivateAdminStats(
     val media: Int = 0,
     val auditConfig: PrivateAuditConfig? = null,
     val time: Long = 0
+)
+
+data class PrivateAdminLogEvent(
+    val id: Long = 0,
+    val actorId: Long = 0,
+    val action: String = "",
+    val payload: JsonObject? = null,
+    val createdAt: Long = 0
+)
+
+data class PrivateAdminLogPage(
+    val events: List<PrivateAdminLogEvent> = emptyList()
 )
 
 class PrivateApiException @JvmOverloads constructor(val status: Int, message: String, val code: String? = null) : IOException(message)
@@ -408,6 +587,52 @@ class PrivateApiClient @JvmOverloads constructor(
 
     fun getUser(userId: Long): PrivateUser = call("GET", "/users/$userId", null, PrivateUser::class.java)
 
+    fun listBlockedUsers(): PrivateBlocked = call("GET", "/blocks", null, PrivateBlocked::class.java)
+
+    fun blockUser(userId: Long) {
+        call("POST", "/users/$userId/block", emptyMap<String, Any>(), JsonObject::class.java)
+    }
+
+    fun unblockUser(userId: Long) {
+        call("DELETE", "/users/$userId/block", null, JsonObject::class.java)
+    }
+
+    fun isUserBlocked(userId: Long): Boolean {
+        val node = call("GET", "/users/$userId/blocked", null, JsonObject::class.java)
+        return node.get("blocked")?.asBoolean == true
+    }
+
+    fun getMessageReadState(chatId: Long, messageId: Long): PrivateReadState =
+        call("GET", "/chats/$chatId/messages/$messageId/readers", null, PrivateReadState::class.java)
+
+    fun getMessageViews(chatId: Long, messageIds: List<Long>): List<PrivateMessageViews> {
+        val node = call("POST", "/chats/$chatId/views", mapOf("ids" to messageIds.take(100)), JsonObject::class.java)
+        return node.getAsJsonArray("views").map { gson.fromJson(it, PrivateMessageViews::class.java) }
+    }
+
+    fun getChatOnlines(chatId: Long): Int {
+        val node = call("GET", "/chats/$chatId/onlines", null, JsonObject::class.java)
+        return node.get("onlines")?.asInt ?: 0
+    }
+
+    fun listDialogFilters(): List<PrivateDialogFilter> {
+        val node = call("GET", "/dialog-filters", null, JsonObject::class.java)
+        val array = node.getAsJsonArray("filters") ?: return emptyList()
+        return array.map { gson.fromJson(it, PrivateDialogFilter::class.java) }
+    }
+
+    fun saveDialogFilter(filter: PrivateDialogFilter) {
+        call("PUT", "/dialog-filters/${filter.id}", filter, JsonObject::class.java)
+    }
+
+    fun deleteDialogFilter(id: Int) {
+        call("DELETE", "/dialog-filters/$id", null, JsonObject::class.java)
+    }
+
+    fun reorderDialogFilters(order: List<Int>) {
+        call("PUT", "/dialog-filters/order", mapOf("order" to order), JsonObject::class.java)
+    }
+
     fun searchUsers(q: String): List<PrivateUser> {
         val encoded = URLEncoder.encode(q, "UTF-8")
         val node = call("GET", "/users/search?q=$encoded", null, JsonObject::class.java)
@@ -522,6 +747,69 @@ class PrivateApiClient @JvmOverloads constructor(
         return PrivateJoinDecision(node.get("approved")?.asBoolean ?: approve, chat)
     }
 
+    fun getChatInvites(chatId: Long, revoked: Boolean? = null): List<PrivateInvite> {
+        val query = if (revoked == null) "" else "?revoked=$revoked"
+        val node = call("GET", "/chats/$chatId/invites$query", null, JsonObject::class.java)
+        return node.getAsJsonArray("invites").map { gson.fromJson(it, PrivateInvite::class.java) }
+    }
+
+    @JvmOverloads
+    fun createChatInvite(
+        chatId: Long,
+        expireDate: Long? = null,
+        usageLimit: Long? = null,
+        requestNeeded: Boolean? = null,
+        title: String? = null,
+        legacyRevokePermanent: Boolean = false
+    ): PrivateInviteExport {
+        val body = mutableMapOf<String, Any>()
+        if (legacyRevokePermanent) body["legacyRevokePermanent"] = true
+        if (expireDate != null) body["expireDate"] = expireDate
+        if (usageLimit != null) body["usageLimit"] = usageLimit
+        if (requestNeeded != null) body["requestNeeded"] = requestNeeded
+        if (title != null) body["title"] = title
+        return call("POST", "/chats/$chatId/invites", body, PrivateInviteExport::class.java)
+    }
+
+    fun editChatInvite(
+        chatId: Long,
+        link: String,
+        revoked: Boolean? = null,
+        expireDate: Long? = null,
+        usageLimit: Long? = null,
+        requestNeeded: Boolean? = null,
+        title: String? = null
+    ): PrivateInviteExport {
+        val body = mutableMapOf<String, Any>("link" to link)
+        if (revoked != null) body["revoked"] = revoked
+        if (expireDate != null) body["expireDate"] = expireDate
+        if (usageLimit != null) body["usageLimit"] = usageLimit
+        if (requestNeeded != null) body["requestNeeded"] = requestNeeded
+        if (title != null) body["title"] = title
+        return call("PATCH", "/chats/$chatId/invites", body, PrivateInviteExport::class.java)
+    }
+
+    fun deleteChatInvite(chatId: Long, link: String) {
+        val encoded = URLEncoder.encode(link, "UTF-8")
+        call("DELETE", "/chats/$chatId/invites?link=$encoded", null, JsonObject::class.java)
+    }
+
+    fun deleteRevokedChatInvites(chatId: Long, adminId: Long? = null) {
+        val body = mutableMapOf<String, Any>()
+        if (adminId != null) body["adminId"] = adminId
+        call("POST", "/chats/$chatId/invites/delete-revoked", body, JsonObject::class.java)
+    }
+
+    fun checkChatInvite(hash: String): PrivateInvitePreview {
+        val encoded = URLEncoder.encode(hash, "UTF-8")
+        return call("GET", "/invites/$encoded", null, PrivateInvitePreview::class.java)
+    }
+
+    fun importChatInvite(hash: String): PrivateInviteImport {
+        val encoded = URLEncoder.encode(hash, "UTF-8")
+        return call("POST", "/invites/$encoded/import", emptyMap<String, Any>(), PrivateInviteImport::class.java)
+    }
+
     // ---------- messages ----------
     fun getMessages(chatId: Long, beforeId: Long? = null, limit: Int = 50): PrivateHistory {
         val q = StringBuilder("/chats/$chatId/messages?limit=$limit")
@@ -534,16 +822,71 @@ class PrivateApiClient @JvmOverloads constructor(
         return call("GET", q, null, PrivateHistory::class.java)
     }
 
-    fun sendMessage(chatId: Long, text: String, clientMsgId: String? = null, replyToId: Long? = null, groupedId: Long? = null): PrivateMessage {
+    fun getScheduledMessages(chatId: Long): List<PrivateMessage> =
+        call("GET", "/chats/$chatId/scheduled", null, PrivateScheduledMessages::class.java).messages.orEmpty()
+
+    fun getForumTopics(chatId: Long, q: String? = null, closed: Boolean? = null, iconEmojiId: Long? = null, limit: Int = 50, offsetTopic: Long = 0): PrivateForumTopicsResult {
+        val qs = StringBuilder("/chats/$chatId/forum/topics?limit=$limit")
+        if (offsetTopic > 0) qs.append("&offsetTopic=").append(offsetTopic)
+        if (!q.isNullOrEmpty()) qs.append("&q=").append(URLEncoder.encode(q, "UTF-8"))
+        if (closed != null) qs.append("&closed=").append(closed)
+        if (iconEmojiId != null && iconEmojiId > 0) qs.append("&iconEmojiId=").append(iconEmojiId)
+        return call("GET", qs.toString(), null, PrivateForumTopicsResult::class.java)
+    }
+
+    fun getForumTopicsById(chatId: Long, ids: List<Long>): PrivateForumTopicsResult {
+        val joined = ids.joinToString(",")
+        return call("GET", "/chats/$chatId/forum/topics/by-id?ids=" + URLEncoder.encode(joined, "UTF-8"), null, PrivateForumTopicsResult::class.java)
+    }
+
+    fun createForumTopic(chatId: Long, title: String, iconColor: Long, iconEmojiId: Long, clientMsgId: String?): PrivateForumTopicResult {
+        val body = mutableMapOf<String, Any>("title" to title, "iconColor" to iconColor, "iconEmojiId" to iconEmojiId)
+        if (clientMsgId != null) body["clientMsgId"] = clientMsgId
+        return call("POST", "/chats/$chatId/forum/topics", body, PrivateForumTopicResult::class.java)
+    }
+
+    fun editForumTopic(chatId: Long, topicId: Long, title: String? = null, iconColor: Long? = null, iconEmojiId: Long? = null, closed: Boolean? = null, hidden: Boolean? = null): PrivateForumTopicResult {
+        val body = mutableMapOf<String, Any>()
+        if (title != null) body["title"] = title
+        if (iconColor != null) body["iconColor"] = iconColor
+        if (iconEmojiId != null) body["iconEmojiId"] = iconEmojiId
+        if (closed != null) body["closed"] = closed
+        if (hidden != null) body["hidden"] = hidden
+        return call("PATCH", "/chats/$chatId/forum/topics/$topicId", body, PrivateForumTopicResult::class.java)
+    }
+
+    fun deleteForumTopic(chatId: Long, topicId: Long): PrivateForumDeleteResult =
+        call("DELETE", "/chats/$chatId/forum/topics/$topicId", null, PrivateForumDeleteResult::class.java)
+
+    fun pinForumTopic(chatId: Long, topicId: Long, pinned: Boolean) {
+        call("POST", "/chats/$chatId/forum/topics/pin", mapOf("topicId" to topicId, "pinned" to pinned), JsonObject::class.java)
+    }
+
+    fun reorderForumTopics(chatId: Long, order: List<Long>, force: Boolean) {
+        call("POST", "/chats/$chatId/forum/topics/reorder", mapOf("order" to order, "force" to force), JsonObject::class.java)
+    }
+
+    fun getReplies(chatId: Long, msgId: Long, offsetId: Long = 0, addOffset: Int = 0, limit: Int = 50): PrivateRepliesResult {
+        val q = "/chats/$chatId/replies?msgId=$msgId&limit=$limit&offsetId=$offsetId&addOffset=$addOffset"
+        return call("GET", q, null, PrivateRepliesResult::class.java)
+    }
+
+    fun sendScheduledMessages(chatId: Long, ids: List<Long>): List<PrivateMessage> =
+        call("POST", "/chats/$chatId/scheduled/send", mapOf("ids" to ids), PrivateScheduledMessages::class.java).messages.orEmpty()
+
+    fun sendMessage(chatId: Long, text: String, clientMsgId: String? = null, replyToId: Long? = null, groupedId: Long? = null, silent: Boolean = false, scheduleDate: Long = 0, topicId: Long = 0): PrivateMessage {
         ensureKeyUploaded()
         val body = mutableMapOf<String, Any>("text" to encryptForChat(chatId, text, null))
         if (clientMsgId != null) body["clientMsgId"] = clientMsgId
         if (replyToId != null) body["replyToId"] = replyToId
         if (groupedId != null && groupedId != 0L) body["groupedId"] = groupedId
+        if (silent) body["silent"] = true
+        if (scheduleDate > 0L) body["scheduleDate"] = scheduleDate
+        if (topicId > 1L) body["topicId"] = topicId
         return call("POST", "/chats/$chatId/messages", body, PrivateMessage::class.java)
     }
 
-    fun sendMediaMessage(chatId: Long, mediaId: Long, type: String, text: String = "", clientMsgId: String? = null, replyToId: Long? = null, groupedId: Long? = null, videoMediaId: Long? = null): PrivateMessage {
+    fun sendMediaMessage(chatId: Long, mediaId: Long, type: String, text: String = "", clientMsgId: String? = null, replyToId: Long? = null, groupedId: Long? = null, videoMediaId: Long? = null, silent: Boolean = false, scheduleDate: Long = 0, topicId: Long = 0): PrivateMessage {
         ensureKeyUploaded()
         val mediaKey = MygramE2ee.getMediaKey(mediaId).ifEmpty { null }
         val videoKey = videoMediaId?.let { MygramE2ee.getMediaKey(it).ifEmpty { null } }
@@ -552,7 +895,25 @@ class PrivateApiClient @JvmOverloads constructor(
         if (clientMsgId != null) body["clientMsgId"] = clientMsgId
         if (replyToId != null) body["replyToId"] = replyToId
         if (groupedId != null && groupedId != 0L) body["groupedId"] = groupedId
+        if (silent) body["silent"] = true
+        if (scheduleDate > 0L) body["scheduleDate"] = scheduleDate
+        if (topicId > 1L) body["topicId"] = topicId
         return call("POST", "/chats/$chatId/messages", body, PrivateMessage::class.java)
+    }
+
+    fun forwardMessage(chatId: Long, sourceMessageId: Long, text: String, mediaId: Long? = null, videoMediaId: Long? = null,
+                       clientMsgId: String? = null, replyToId: Long? = null, groupedId: Long? = null, silent: Boolean = false, scheduleDate: Long = 0, topicId: Long = 0): PrivateMessage {
+        ensureKeyUploaded()
+        val mediaKey = mediaId?.takeIf { it > 0L }?.let { MygramE2ee.getMediaKey(it).ifEmpty { null } }
+        val videoKey = videoMediaId?.takeIf { it > 0L }?.let { MygramE2ee.getMediaKey(it).ifEmpty { null } }
+        val body = mutableMapOf<String, Any>("messageId" to sourceMessageId, "text" to encryptForChat(chatId, text, mediaKey, videoKey))
+        if (clientMsgId != null) body["clientMsgId"] = clientMsgId
+        if (replyToId != null) body["replyToId"] = replyToId
+        if (groupedId != null && groupedId != 0L) body["groupedId"] = groupedId
+        if (silent) body["silent"] = true
+        if (scheduleDate > 0L) body["scheduleDate"] = scheduleDate
+        if (topicId > 1L) body["topicId"] = topicId
+        return call("POST", "/chats/$chatId/forward", body, PrivateMessage::class.java)
     }
 
     fun getMessage(messageId: Long): PrivateMessage =
@@ -583,6 +944,15 @@ class PrivateApiClient @JvmOverloads constructor(
 
     fun deleteMessage(messageId: Long) {
         call("DELETE", "/messages/$messageId", null, JsonObject::class.java)
+    }
+
+    fun hideMessage(messageId: Long) {
+        call("POST", "/messages/$messageId/hide", null, JsonObject::class.java)
+    }
+
+    fun clearHistory(chatId: Long, maxId: Long, revoke: Boolean): Int {
+        val node = call("DELETE", "/chats/$chatId/history?maxId=$maxId&revoke=$revoke", null, JsonObject::class.java)
+        return node.get("count")?.asInt ?: 0
     }
 
     fun setMessageReaction(messageId: Long, reaction: String?): PrivateMessage =
@@ -630,6 +1000,73 @@ class PrivateApiClient @JvmOverloads constructor(
             if (enc != null && media.id > 0) MygramE2ee.storeMediaKey(media.id, enc.key)
             return media
         }
+    }
+
+    fun getPrivacyRules(): Map<String, List<PrivatePrivacyRule>> =
+        call("GET", "/privacy", null, PrivatePrivacyRules::class.java).rules
+
+    fun setPrivacyRules(key: String, rules: List<PrivatePrivacyRule>): List<PrivatePrivacyRule> =
+        call("PUT", "/privacy/$key", mapOf("rules" to rules), PrivatePrivacySet::class.java).rules
+
+    fun searchGifs(query: String, offset: Int = 0, limit: Int = 50): List<PrivateMedia> =
+        call("GET", "/gifs/search?q=" + URLEncoder.encode(query, "UTF-8") + "&offset=" + offset + "&limit=" + limit, null, PrivateGifSearch::class.java).media
+
+    fun getSavedMedia(kind: String): List<PrivateMedia> =
+        call("GET", "/saved-media/$kind", null, PrivateSavedMedia::class.java).media
+
+    fun saveSavedMedia(kind: String, mediaId: Long) {
+        call("PUT", "/saved-media/$kind/$mediaId", null, JsonObject::class.java)
+    }
+
+    fun unsaveSavedMedia(kind: String, mediaId: Long) {
+        call("DELETE", "/saved-media/$kind/$mediaId", null, JsonObject::class.java)
+    }
+
+    fun clearSavedMedia(kind: String) {
+        call("DELETE", "/saved-media/$kind", null, JsonObject::class.java)
+    }
+
+    fun listStickerSets(query: String = ""): List<PrivateStickerSet> {
+        val encoded = URLEncoder.encode(query, "UTF-8").replace("+", "%20")
+        return call("GET", "/sticker-sets?q=$encoded", null, PrivateStickerSets::class.java).sets
+    }
+
+    fun getStickerSet(id: Long): PrivateStickerSet =
+        call("GET", "/sticker-sets/$id", null, PrivateStickerSetEnvelope::class.java).set
+
+    fun createStickerSet(title: String, mediaIds: List<Long>, emoticons: List<String> = emptyList(), shortName: String = ""): PrivateStickerSet {
+        val body = mapOf(
+            "title" to title,
+            "shortName" to shortName,
+            "mediaIds" to mediaIds,
+            "emoticons" to emoticons
+        )
+        return call("POST", "/sticker-sets", body, PrivateStickerSetEnvelope::class.java).set
+    }
+
+    fun installStickerSet(id: Long): PrivateStickerSet =
+        call("POST", "/sticker-sets/$id/install", null, PrivateStickerSetEnvelope::class.java).set
+
+    fun uninstallStickerSet(id: Long): PrivateStickerSet =
+        call("DELETE", "/sticker-sets/$id/install", null, PrivateStickerSetEnvelope::class.java).set
+
+    fun addStickerItem(setId: Long, mediaId: Long, emoticon: String): PrivateStickerSet =
+        call("POST", "/sticker-sets//items", mapOf("mediaId" to mediaId, "emoticon" to emoticon), PrivateStickerSetEnvelope::class.java).set
+
+    fun patchStickerItem(setId: Long, mediaId: Long, emoticon: String? = null, position: Int? = null): PrivateStickerSet {
+        val body = mutableMapOf<String, Any>()
+        if (emoticon != null) body["emoticon"] = emoticon
+        if (position != null) body["position"] = position
+        return call("PATCH", "/sticker-sets//items/", body, PrivateStickerSetEnvelope::class.java).set
+    }
+
+    fun removeStickerItem(setId: Long, mediaId: Long): PrivateStickerSet =
+        call("DELETE", "/sticker-sets//items/", null, PrivateStickerSetEnvelope::class.java).set
+
+    fun renameStickerSet(setId: Long, title: String, shortName: String? = null): PrivateStickerSet {
+        val body = mutableMapOf<String, Any>("title" to title)
+        if (!shortName.isNullOrEmpty()) body["shortName"] = shortName
+        return call("PATCH", "/sticker-sets/", body, PrivateStickerSetEnvelope::class.java).set
     }
 
     fun mediaUrl(media: PrivateMedia): String {
@@ -682,6 +1119,16 @@ class PrivateApiClient @JvmOverloads constructor(
     fun adminLogs(limit: Int = 200): List<PrivateAuditLog> {
         val node = call("GET", "/admin/audit/logs?limit=$limit", null, JsonObject::class.java)
         return node.getAsJsonArray("logs").map { gson.fromJson(it, PrivateAuditLog::class.java) }
+    }
+
+    fun getChatAdminLog(chatId: Long, limit: Int, beforeId: Long, afterId: Long, query: String, actions: String, actors: String): PrivateAdminLogPage {
+        val qs = StringBuilder("limit=$limit")
+        if (beforeId > 0) qs.append("&beforeId=$beforeId")
+        if (afterId > 0) qs.append("&afterId=$afterId")
+        if (!query.isNullOrBlank()) qs.append("&q=").append(URLEncoder.encode(query, "UTF-8"))
+        if (!actions.isNullOrBlank()) qs.append("&actions=").append(URLEncoder.encode(actions, "UTF-8"))
+        if (!actors.isNullOrBlank()) qs.append("&actors=").append(URLEncoder.encode(actors, "UTF-8"))
+        return call("GET", "/chats/$chatId/admin-log?$qs", null, PrivateAdminLogPage::class.java)
     }
 
     fun adminUsers(): List<PrivateUser> {
