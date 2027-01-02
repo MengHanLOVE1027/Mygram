@@ -1,6 +1,7 @@
 package tw.nekomimi.privatechat;
 
 import android.content.Context;
+import android.content.SharedPreferences;
 import android.net.Uri;
 
 import com.google.gson.Gson;
@@ -122,6 +123,43 @@ public final class MygramServers {
         }
         urls.add(url);
         saveCustom(context, urls);
+        return true;
+    }
+
+    /** Edits an existing self-hosted server address, keeping selection, session URL and saved account info. */
+    public static boolean updateCustom(Context context, String rawOldUrl, String rawNewUrl) {
+        String oldUrl = normalize(rawOldUrl);
+        String newUrl = normalize(rawNewUrl);
+        if (oldUrl == null || newUrl == null || isTelegramOfficial(newUrl)) return false;
+        List<String> urls = customUrls(context);
+        int index = urls.indexOf(oldUrl);
+        if (index < 0) return false;
+        if (oldUrl.equals(newUrl)) return true;
+        if (urls.contains(newUrl)) return false;
+        urls.set(index, newUrl);
+        saveCustom(context, urls);
+
+        SharedPreferences sp = prefs(context);
+        SharedPreferences.Editor editor = sp.edit();
+        String current = normalize(sp.getString(KEY_CURRENT, null));
+        if (oldUrl.equals(current)) {
+            editor.putString(KEY_CURRENT, newUrl);
+        }
+        String accountRaw = sp.getString("acc:" + oldUrl, null);
+        boolean hasAccount = accountRaw != null;
+        if (hasAccount) {
+            editor.remove("acc:" + oldUrl);
+            editor.putString("acc:" + newUrl, accountRaw);
+        }
+        editor.apply();
+
+        String sessionUrl = normalize(PrivateSession.INSTANCE.baseUrl(context));
+        if (oldUrl.equals(current) || oldUrl.equals(sessionUrl)) {
+            PrivateSession.INSTANCE.saveBaseUrl(context, newUrl);
+            if (current == null || !oldUrl.equals(current)) {
+                prefs(context).edit().putString(KEY_CURRENT, newUrl).apply();
+            }
+        }
         return true;
     }
 

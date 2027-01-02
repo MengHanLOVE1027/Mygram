@@ -472,22 +472,6 @@ public class SharedConfig {
                 editor.putBoolean("proxyRotationEnabled", proxyRotationEnabled);
                 editor.putInt("proxyRotationTimeout", proxyRotationTimeout);
 
-                if (pendingAppUpdate != null) {
-                    try {
-                        SerializedData data = new SerializedData(pendingAppUpdate.getObjectSize());
-                        pendingAppUpdate.serializeToStream(data);
-                        String str = Base64.encodeToString(data.toByteArray(), Base64.DEFAULT);
-                        editor.putString("appUpdate", str);
-                        editor.putInt("appUpdateBuild", pendingAppUpdateBuildVersion);
-                        data.cleanup();
-                    } catch (Exception ignore) {
-
-                    }
-                } else {
-                    editor.remove("appUpdate");
-                }
-                editor.putLong("appUpdateCheckTime", lastUpdateCheckTime);
-
                 editor.apply();
 
                 editor = ApplicationLoader.applicationContext.getSharedPreferences("mainconfig", Context.MODE_PRIVATE).edit();
@@ -554,43 +538,11 @@ public class SharedConfig {
             } else {
                 passcodeSalt = new byte[0];
             }
-            lastUpdateCheckTime = preferences.getLong("appUpdateCheckTime", System.currentTimeMillis());
-            try {
-                String update = preferences.getString("appUpdate", null);
-                if (update != null) {
-                    pendingAppUpdateBuildVersion = preferences.getInt("appUpdateBuild", buildVersion());
-                    byte[] arr = Base64.decode(update, Base64.DEFAULT);
-                    if (arr != null) {
-                        SerializedData data = new SerializedData(arr);
-                        pendingAppUpdate = (TLRPC.TL_help_appUpdate) TLRPC.help_AppUpdate.TLdeserialize(data, data.readInt32(false), false);
-                        data.cleanup();
-                    }
-                }
-                if (pendingAppUpdate != null) {
-                    long updateTime = 0;
-                    int updateVersion = 0;
-                    //String updateVersionString = null;
-                    try {
-                        PackageInfo packageInfo = ApplicationLoader.applicationContext.getPackageManager().getPackageInfo(ApplicationLoader.applicationContext.getPackageName(), 0);
-                        updateVersion = packageInfo.versionCode;
-                        //updateVersionString = packageInfo.versionName;
-                    } catch (Exception e) {
-                        FileLog.e(e);
-                    }
-                    if (updateVersion == 0) {
-                        updateVersion = buildVersion();
-                    }
-                    ///if (updateVersionString == null) {
-                    ///    updateVersionString = BuildVars.BUILD_VERSION_STRING;
-                    ///}
-                    if (pendingAppUpdateBuildVersion != updateVersion || pendingAppUpdate.version == null/* || updateVersionString.compareTo(pendingAppUpdate.version) >= 0*/ || BuildVars.DEBUG_PRIVATE_VERSION) {
-                        pendingAppUpdate = null;
-                        AndroidUtilities.runOnUIThread(SharedConfig::saveConfig);
-                    }
-                }
-            } catch (Exception e) {
-                FileLog.e(e);
-            }
+            // App updates are fetched from GitHub Releases by MygramUpdater; drop legacy server update state.
+            pendingAppUpdate = null;
+            pendingAppUpdateBuildVersion = 0;
+            lastUpdateCheckTime = 0;
+            preferences.edit().remove("appUpdate").remove("appUpdateBuild").remove("appUpdateCheckTime").apply();
 
             preferences = ApplicationLoader.applicationContext.getSharedPreferences("mainconfig", Activity.MODE_PRIVATE);
             SaveToGallerySettingsHelper.load(preferences);

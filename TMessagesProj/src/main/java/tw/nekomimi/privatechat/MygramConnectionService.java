@@ -84,7 +84,6 @@ public class MygramConnectionService extends Service {
             }
             FileLog.d("MygramConnectionService onStartCommand notificationsEnabled=" + enabled + " quietImportance=" + quietImportance);
             MygramRealtime.ensureStarted(0, getApplicationContext());
-            MygramUpdater.autoCheck(getApplicationContext());
         } catch (Throwable t) {
             FileLog.e("MygramConnectionService onStartCommand: " + t);
         }

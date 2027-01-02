@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Query, State};
 use axum::http::HeaderMap;
 use axum::response::IntoResponse;
@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 use tokio::sync::broadcast::error::RecvError;
 
 use crate::auth::auth_from_token;
-use crate::repo::{member_ids, member_role, message_json, now_ms};
+use crate::repo::{member_ids, member_role, now_ms};
 use crate::AppState;
 
 #[derive(Deserialize)]
@@ -43,7 +43,7 @@ pub async fn ws_handler(
     };
     let rx = state.tx.subscribe();
     crate::log::info("WS", format!("connected user_id={}", auth.id));
-    ws.on_upgrade(move |socket| handle_socket(socket, state, auth.id, rx))
+    ws.on_upgrade(move |socket| handle_socket(socket, state, auth.id, auth.device_id, rx))
 }
 
 async fn send_json(socket: &mut WebSocket, v: Value) -> bool {
@@ -72,50 +72,20 @@ async fn handle_socket(
     mut socket: WebSocket,
     state: AppState,
     uid: i64,
+    device_id: Option<String>,
     mut rx: tokio::sync::broadcast::Receiver<crate::Event>,
 ) {
     {
         let conn = state.db.lock().unwrap();
         let _ = conn.execute("UPDATE users SET last_seen_at = ?1 WHERE id = ?2", params![now_ms(), uid]);
     }
+    *state.online.lock().unwrap().entry(uid).or_insert(0) += 1;
     let peers = presence_peers(&state, uid);
     state.emit(peers.clone(), json!({ "type": "presence", "data": { "userId": uid, "online": true } }));
     let _ = send_json(&mut socket, json!({ "type": "hello", "data": { "userId": uid, "time": now_ms() } })).await;
-    // 离线补偿：把用户尚未读到的消息补发一遍（客户端会做本地去重）
-    let missed_ids: Vec<i64> = {
-        let conn = state.db.lock().unwrap();
-        let now = now_ms();
-        let mut stmt = conn
-            .prepare(
-                "SELECT m.id FROM messages m JOIN chat_members cm ON cm.chat_id = m.chat_id AND cm.user_id = ?1 \
-                 WHERE m.id > cm.last_read_id AND m.sender_id != ?1 AND m.deleted_at IS NULL \
-                 AND (m.expires_at IS NULL OR m.expires_at > ?2) AND m.created_at >= cm.joined_at \
-                 ORDER BY m.id ASC LIMIT 200",
-            )
-            .ok();
-        if let Some(stmt) = stmt.as_mut() {
-            stmt.query_map(params![uid, now], |r| r.get::<_, i64>(0))
-                .map(|rows| rows.filter_map(|x| x.ok()).collect())
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        }
-    };
-    let mut missed_events = Vec::new();
-    for mid in missed_ids {
-        let conn = state.db.lock().unwrap();
-        let chat_id: Option<i64> = conn
-            .query_row("SELECT chat_id FROM messages WHERE id = ?1", params![mid], |r| r.get(0))
-            .ok();
-        if let Some(cid) = chat_id {
-            if let Ok(Some(msg)) = message_json(&conn, mid, false) {
-                missed_events.push(json!({ "type": "message.new", "data": { "chatId": cid, "message": msg } }));
-            }
-        }
-    }
-    for ev in missed_events {
-        if !send_json(&mut socket, ev).await { break; }
-    }
+    // Offline catch-up is driven by the durable per-account PTS log (the
+    // client calls updates.getDifference on open). Do not replay raw messages
+    // here: those carried no PTS and could race ahead of the delta stream.
 
     let mut ping = tokio::time::interval(Duration::from_secs(25));
     ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -140,6 +110,29 @@ async fn handle_socket(
                 match ev {
                     Ok(ev) => {
                         if ev.to.contains(&uid) {
+                            let event = serde_json::from_str::<Value>(&ev.payload).ok();
+                            let typ = event.as_ref().and_then(|v| v.get("type")).and_then(Value::as_str).unwrap_or("");
+                            let revoked = typ == "session.revoked";
+                            let this_device_revoked = typ == "device.revoked"
+                                && event.as_ref().and_then(|v| v.pointer("/data/deviceId")).and_then(Value::as_str)
+                                    == device_id.as_deref()
+                                && device_id.is_some();
+                            if revoked {
+                                let _ = socket.send(Message::Text(ev.payload.into())).await;
+                                let _ = socket.send(Message::Close(Some(CloseFrame {
+                                    code: 4001,
+                                    reason: "password_changed".into(),
+                                }))).await;
+                                break;
+                            }
+                            if this_device_revoked {
+                                let _ = socket.send(Message::Text(ev.payload.into())).await;
+                                let _ = socket.send(Message::Close(Some(CloseFrame {
+                                    code: 4002,
+                                    reason: "device_revoked".into(),
+                                }))).await;
+                                break;
+                            }
                             if socket.send(Message::Text(ev.payload.into())).await.is_err() { break; }
                         }
                     }
@@ -153,6 +146,16 @@ async fn handle_socket(
         }
     }
 
+    {
+        let mut online = state.online.lock().unwrap();
+        if let Some(count) = online.get_mut(&uid) {
+            if *count <= 1 {
+                online.remove(&uid);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
     crate::log::info("WS", format!("disconnected user_id={}", uid));
     state.emit(peers, json!({ "type": "presence", "data": { "userId": uid, "online": false } }));
     let conn = state.db.lock().unwrap();

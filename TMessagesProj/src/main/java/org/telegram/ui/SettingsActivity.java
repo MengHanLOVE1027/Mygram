@@ -194,8 +194,6 @@ public class SettingsActivity extends BaseFragment implements NotificationCenter
     private View navigationBar;
     private View actionBarFadeView;
 
-    private int versionViewPressCount = 0;
-
     public SettingsActivity() {
         this(null);
     }
@@ -471,18 +469,7 @@ public class SettingsActivity extends BaseFragment implements NotificationCenter
         versionView.setPadding(dp(21), dp(10), dp(21), dp(10));
         versionView.setGravity(Gravity.CENTER);
         ThemeBind.selectorBackground(versionView, Theme.createSelectorDrawable(getThemedColor(Theme.key_listSelector), Theme.RIPPLE_MASK_ALL), null, ThemeBind.of(Theme.key_listSelector), getResourceProvider());
-        versionView.setOnClickListener(v -> {
-            versionViewPressCount++;
-            if (versionViewPressCount < 2 && !BuildVars.DEBUG_PRIVATE_VERSION) {
-                try {
-                    Toast.makeText(getParentActivity(), getString(R.string.DebugMenuLongPress), Toast.LENGTH_SHORT).show();
-                } catch (Exception e) {
-                    FileLog.e(e);
-                }
-                return;
-            }
-            presentFragment(new DebugSettingsActivity());
-        });
+        versionView.setOnClickListener(v -> presentFragment(new DebugSettingsActivity()));
 
         navigationBar = new View(context);
 //        fragmentView.addView(navigationBar, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, 0, Gravity.BOTTOM | Gravity.FILL_HORIZONTAL));
@@ -538,12 +525,13 @@ public class SettingsActivity extends BaseFragment implements NotificationCenter
         avatarView.setForUserOrChat(user, avatarDrawable);
         titleView.setText(UserObject.getUserName(user));
         final StringBuilder sb = new StringBuilder();
-        if (user != null) {
+        if (user != null && user.phone != null && !user.phone.isEmpty()) {
             sb.append(PhoneFormat.getInstance().format("+" + user.phone));
         }
         final String username = UserObject.getPublicUsername(user);
-        if (username != null) {
-            sb.append(" • @").append(username);
+        if (username != null && !username.isEmpty()) {
+            if (sb.length() > 0) sb.append(" • ");
+            sb.append('@').append(username);
         }
         subtitleView.setText(sb);
 
@@ -619,6 +607,7 @@ public class SettingsActivity extends BaseFragment implements NotificationCenter
     public void onResume() {
         super.onResume();
         MygramLogOverlay.onSettingsResume(getParentActivity());
+        tw.nekomimi.privatechat.MygramRequestRouter.refreshMe(currentAccount);
         if (listView.adapter != null) {
             listView.adapter.update(false);
         }
@@ -851,8 +840,12 @@ public class SettingsActivity extends BaseFragment implements NotificationCenter
 
         items.add(UItem.asHeader("Mygram"));
         items.add(SettingCell.Factory.of(26, 0xFF3B82F6, 0xFF2563EB, R.drawable.menu_feature_code, getString(R.string.MygramServers), getString(R.string.MygramServersInfo)));
-        items.add(SettingCell.Factory.of(27, 0xFFF45255, 0xFFDF3955, R.drawable.notifications_settings, getString(R.string.MygramNotificationDiagnostics), getString(R.string.MygramNotificationDiagnosticsInfo)));
+        if (isMygramAdmin()) {
+            items.add(SettingCell.Factory.of(29, 0xFF6B7280, 0xFF4B5563, R.drawable.menu_feature_code, getString(R.string.MygramAdminSettings), getString(R.string.MygramAdminSettingsInfo)));
+        }
         items.add(SettingCell.Factory.of(28, 0xFF3BAA6E, 0xFF238A56, R.drawable.menu_feature_code, getString(R.string.MygramCheckUpdate), getString(R.string.MygramCheckUpdateInfo)));
+        items.add(SettingCell.Factory.of(30, 0xFF3B82F6, 0xFF2563EB, R.drawable.menu_feature_code, getString(R.string.MygramChangePassword), getString(R.string.MygramChangePasswordInfo)));
+        items.add(SettingCell.Factory.of(31, 0xFF3B82F6, 0xFF2563EB, R.drawable.menu_feature_code, tw.nekomimi.privatechat.MygramStrings.pick("已登录设备", "Active devices"), tw.nekomimi.privatechat.MygramStrings.pick("管理使用当前账号的设备", "Manage devices signed in to this account")));
         items.add(UItem.asShadow(null));
 
         items.add(UItem.asHeader(getString(R.string.SettingsHelp)));
@@ -871,6 +864,15 @@ public class SettingsActivity extends BaseFragment implements NotificationCenter
         }
 
         items.add(UItem.asCustomShadow(versionView));
+    }
+
+    private static boolean isMygramAdmin() {
+        try {
+            tw.nekomimi.privatechat.net.PrivateUser user = tw.nekomimi.privatechat.PrivateSession.INSTANCE.user(ApplicationLoader.applicationContext);
+            return user != null && (user.isAdmin() || user.isSuperAdmin());
+        } catch (Throwable ignore) {
+            return false;
+        }
     }
 
     private void presentSettingFragment(BaseFragment fragment) {
@@ -987,13 +989,19 @@ public class SettingsActivity extends BaseFragment implements NotificationCenter
                 break;
 
             case 26:
-                tw.nekomimi.privatechat.MygramServersUi.show(getParentActivity());
-                break;
-            case 27:
-                tw.nekomimi.privatechat.MygramNotificationUi.show(getParentActivity());
+                presentFragment(new tw.nekomimi.privatechat.MygramServersFragment());
                 break;
             case 28:
                 tw.nekomimi.privatechat.MygramUpdater.check(getParentActivity(), true);
+                break;
+            case 30:
+                presentFragment(new tw.nekomimi.privatechat.MygramChangePasswordFragment());
+                break;
+            case 31:
+                presentFragment(new tw.nekomimi.privatechat.MygramDevicesFragment());
+                break;
+            case 29:
+                presentSettingFragment(new MygramAdminSettingsActivity());
                 break;
             case 24:
                 MygramLogOverlay.onSettingsClick(getParentActivity());

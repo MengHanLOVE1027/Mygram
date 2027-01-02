@@ -1,13 +1,28 @@
 name: Dev → Main PR
 
 on:
-  push:
-    branches: [dev]
   workflow_dispatch:
+    inputs:
+      beta_tag:
+        description: 写入 PR 的 Beta 标签（留空使用当前最新 Beta）
+        required: false
+        type: string
+        default: ''
+  workflow_call:
+    inputs:
+      beta_tag:
+        description: 刚完成构建的 Beta 标签
+        required: false
+        type: string
+        default: ''
 
 permissions:
   contents: read
   pull-requests: write
+
+concurrency:
+  group: dev-main-pr
+  cancel-in-progress: true
 
 jobs:
   create-pr:
@@ -17,7 +32,7 @@ jobs:
       - name: Checkout dev
         uses: actions/checkout@v7
         with:
-          ref: dev
+          ref: ${{ inputs.beta_tag || 'dev' }}
           fetch-depth: 0
 
       - name: Get version
@@ -50,20 +65,34 @@ jobs:
           fi
 
           AUTHORS="$(gh api "repos/${GITHUB_REPOSITORY}/compare/main...dev" \
-            --jq '[.commits[]? | select(.author.login != "github-actions[bot]") | .author.login // empty] | unique | map("@" + .) | join(" ")' \
+            --jq '[.commits[]? | select(.author.login != null and .author.login != "github-actions[bot]") | .author.login] | unique | map("[**@" + . + "**](https://github.com/" + . + ")") | join(" ")' \
             2>/dev/null || true)"
           if [ -z "${AUTHORS}" ]; then
             AUTHORS="（暂无）"
           fi
 
           BETA_TAGS="$(git tag --list "v${BASE_VERSION}-beta.*" | sort -V | sed 's/^/- /' || true)"
+          LATEST_BETA="${{ inputs.beta_tag }}"
+          if [ -z "${LATEST_BETA}" ]; then
+            LATEST_BETA="$(git tag --list "v${BASE_VERSION}-beta.*" | sort -V | tail -n1 || true)"
+          fi
+          if [ -z "${LATEST_BETA}" ]; then
+            LATEST_BETA="v${BASE_VERSION}-beta.1"
+          fi
+          if ! git merge-base --is-ancestor "${LATEST_BETA}" HEAD 2>/dev/null; then
+            echo "Beta tag ${LATEST_BETA} is not an ancestor of the checked out commit"
+            exit 1
+          fi
+          MAX_RELEASE_N="$(git tag --list "v${BASE_VERSION}-release.*" | awk -F. '{print $NF}' | grep -E '^[0-9]+$' | sort -n | tail -n1 || true)"
+          NEXT_RELEASE_TAG="v${BASE_VERSION}-release.$(( ${MAX_RELEASE_N:-0} + 1 ))"
+          PR_TITLE="${LATEST_BETA} → ${NEXT_RELEASE_TAG}: Dev → Main"
           if [ -z "${BETA_TAGS}" ]; then
             BETA_TAGS="- 暂无 Beta 构建"
           fi
 
           BODY_FILE="${RUNNER_TEMP}/pr-body.md"
           cat > "${BODY_FILE}" <<PR_BODY_EOF
-          ## 🚀 合并请求：Mygram v${BASE_VERSION}（Dev → Main）
+          ## 🚀 合并请求：Mygram ${LATEST_BETA} → ${NEXT_RELEASE_TAG}（Dev → Main）
 
           ### 📝 本次变更
           ${COMMITS}
@@ -77,10 +106,11 @@ jobs:
           ---
 
           > 审核通过后，请仓库所有者为本 PR 添加 \`approved\` 标签。
-          > Action 会自动将本 PR 合并到 \`main\`，并触发 \`v${BASE_VERSION}-release.N\` 正式构建与发布。
+          > Action 会自动将本 PR 合并到 \`main\`，并触发 \`${NEXT_RELEASE_TAG}\` 正式构建与发布。
           PR_BODY_EOF
 
           {
+            echo "TITLE=${PR_TITLE}"
             echo "BODY<<PR_BODY_DELIMITER_9F3A"
             cat "${BODY_FILE}"
             echo "PR_BODY_DELIMITER_9F3A"
@@ -90,7 +120,7 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          PR_TITLE: "v${{ steps.version.outputs.base }}: Dev → Main"
+          PR_TITLE: ${{ steps.body.outputs.TITLE }}
           PR_BODY: ${{ steps.body.outputs.BODY }}
         run: |
           set -euo pipefail

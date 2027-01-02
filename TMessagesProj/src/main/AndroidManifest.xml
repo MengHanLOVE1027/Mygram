@@ -780,12 +780,6 @@
 
         <receiver android:name=".ShortcutResultReceiver" android:exported="false"/>
 
-        <activity
-            android:name="tw.nekomimi.privatechat.MygramUpdateActivity"
-            android:exported="false"
-            android:excludeFromRecents="true"
-            android:launchMode="singleTop"
-            android:theme="@style/TransparentDialogNoAnimation" />
         <provider
             android:name="androidx.core.content.FileProvider"
             android:authorities="${applicationId}.provider"

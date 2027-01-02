@@ -1,5 +1,6 @@
 package tw.nekomimi.nekogram.settings;
 
+import android.content.Context;
 import android.os.CountDownTimer;
 import android.view.View;
 import android.widget.TextView;
@@ -10,9 +11,7 @@ import org.telegram.messenger.FileLog;
 import org.telegram.messenger.LocaleController;
 import org.telegram.messenger.MessagesController;
 import org.telegram.messenger.R;
-import org.telegram.messenger.SharedConfig;
 import org.telegram.messenger.Utilities;
-import org.telegram.messenger.browser.Browser;
 import org.telegram.tgnet.TLRPC;
 import org.telegram.tgnet.tl.TL_account;
 import org.telegram.ui.ActionBar.AlertDialog;
@@ -29,7 +28,7 @@ import tw.nekomimi.nekogram.Extra;
 import tw.nekomimi.nekogram.NekoConfig;
 import tw.nekomimi.nekogram.helpers.AnalyticsHelper;
 import tw.nekomimi.nekogram.helpers.SettingsHelper;
-import tw.nekomimi.nekogram.helpers.remote.UpdateHelper;
+import tw.nekomimi.privatechat.MygramUpdater;
 
 public class NekoExperimentalSettingsActivity extends BaseNekoSettingsActivity {
 
@@ -72,7 +71,7 @@ public class NekoExperimentalSettingsActivity extends BaseNekoSettingsActivity {
         items.add(UItem.asShadow(null));
 
         if (getParentActivity() instanceof LaunchActivity) {
-            items.add(TextDetailSettingsCellFactory.of(checkUpdateRow, LocaleController.getString(R.string.CheckUpdate), UpdateHelper.formatDateUpdate(SharedConfig.lastUpdateCheckTime)).slug("checkUpdate"));
+            items.add(TextDetailSettingsCellFactory.of(checkUpdateRow, LocaleController.getString(R.string.CheckUpdate), MygramUpdater.formatLastCheck(getParentActivity().getApplicationContext())).slug("checkUpdate"));
             items.add(UItem.asShadow(null));
         }
 
@@ -235,17 +234,13 @@ public class NekoExperimentalSettingsActivity extends BaseNekoSettingsActivity {
             }
             showRestartBulletin();
         } else if (id == checkUpdateRow) {
-            if (getParentActivity() instanceof LaunchActivity launchActivity) {
-                launchActivity.checkAppUpdate(true, new Browser.Progress() {
-                    @Override
-                    public void end() {
-                        item.subtext = UpdateHelper.formatDateUpdate(SharedConfig.lastUpdateCheckTime);
-                        listView.adapter.notifyItemChanged(position);
-                    }
-                });
-                item.subtext = LocaleController.getString(R.string.CheckingUpdate);
+            final Context context = getParentActivity().getApplicationContext();
+            MygramUpdater.check(getParentActivity(), true, () -> {
+                item.subtext = MygramUpdater.formatLastCheck(context);
                 listView.adapter.notifyItemChanged(position);
-            }
+            });
+            item.subtext = LocaleController.getString(R.string.CheckingUpdate);
+            listView.adapter.notifyItemChanged(position);
         } else if (id == localCustomEmojiRow) {
             NekoConfig.toggleLocalCustomEmoji();
             if (view instanceof TextCheckCell) {

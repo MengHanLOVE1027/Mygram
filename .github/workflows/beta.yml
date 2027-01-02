@@ -13,6 +13,7 @@ on:
 
 permissions:
   contents: write
+  pull-requests: write
 
 jobs:
   beta:
@@ -23,4 +24,12 @@ jobs:
       artifact_name: mygram-beta
       build_ref: dev
       build_native: ${{ inputs.build_native || false }}
+    secrets: inherit
+
+  update-pr:
+    name: Update Dev → Main PR
+    needs: beta
+    uses: ./.github/workflows/dev-pr.yml
+    with:
+      beta_tag: ${{ needs.beta.outputs.tag }}
     secrets: inherit
